@@ -409,7 +409,7 @@ func refusesWorktreeThatChangesAfterReview(_ change: String) async throws {
     store.requestWorktreeRemoval(checkout)
     #expect(store.worktreeToRemove?.id == checkout.id)
     #expect(FileManager.default.fileExists(atPath: target.path))
-    store.worktreeToRemove = nil
+    store.cancelWorktreeRemoval()
     #expect(FileManager.default.fileExists(atPath: target.path))
 }
 

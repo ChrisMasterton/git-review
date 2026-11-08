@@ -28,6 +28,73 @@ private final class CommitFixture {
     }
 }
 
+@MainActor
+private func prepareManualDraft(_ store: RepositoryStore, for repository: RepositorySnapshot) async throws {
+    store.requestCommit(repository)
+    store.writeManualCommitMessage()
+    for _ in 0..<500 {
+        if !store.isGeneratingCommit { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(!store.isGeneratingCommit && store.commitDraft != nil && store.commitFlowError == nil)
+}
+
+@Test @MainActor func manualCommitCanRecoverFromPreparationFailureAndKeepItsReviewAcrossRefresh() async throws {
+    let fixture = try CommitFixture()
+    try fixture.write("file.txt", "Reviewed content\n")
+    let repository = try await fixture.snapshot()
+    let suite = "git-review-commit-workflow-tests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(false, forKey: "fetchRemotes")
+    let store = RepositoryStore(defaults: defaults)
+    store.roots = [fixture.root]
+
+    // A scan can become stale before the user chooses how to write the message.
+    try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("file.txt"))
+    store.requestCommit(repository)
+    store.writeManualCommitMessage()
+    for _ in 0..<500 {
+        if !store.isGeneratingCommit { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(!store.commitFlow.isActive)
+    #expect(store.commitDraft == nil && store.commitMessage.isEmpty)
+    #expect(store.commitFlowError == CommitFlowError.noChanges.localizedDescription)
+
+    store.dismissCommitError()
+    try fixture.write("file.txt", "Reviewed content\n")
+    try await prepareManualDraft(store, for: repository)
+    store.updateCommitMessage("Save reviewed content")
+    let fingerprint = try #require(store.commitDraft?.fingerprint)
+    store.refresh()
+    #expect(store.isRefreshing)
+    #expect(store.commitMessage == "Save reviewed content" && store.commitDraft?.fingerprint == fingerprint)
+    for _ in 0..<500 {
+        if !store.isRefreshing { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(!store.isRefreshing)
+    #expect(store.commitMessage == "Save reviewed content" && store.commitDraft?.fingerprint == fingerprint)
+    store.commitDraftMessage()
+    // Sheet dismissal, duplicate submission, and text binding events cannot
+    // change the review while its Git effect owns the submitted contents.
+    store.cancelCommitDraft()
+    store.commitDraftMessage()
+    store.updateCommitMessage("Unsubmitted message")
+    #expect(store.isCommitting && store.commitMessage == "Save reviewed content")
+    for _ in 0..<500 {
+        if !store.isCommitting && !store.isRefreshing { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(!store.isCommitting && !store.isRefreshing && store.commitFlowError == nil)
+    #expect(store.commitDraft == nil && store.commitMessage.isEmpty)
+    #expect(store.selectedRepository == nil)
+    #expect(store.repositories.first?.changes.isEmpty == true)
+    #expect(try fixture.git(["log", "-1", "--format=%B"]) == "Save reviewed content")
+    #expect(try fixture.git(["show", "HEAD:file.txt"]) == "Reviewed content")
+}
+
 @Test(arguments: [false, true])
 func commitPromptOmitsStagedNewFileContentsAndKeepsLocalFingerprint(_ mnemonicPrefixes: Bool) async throws {
     let fixture = try CommitFixture()
@@ -429,6 +496,7 @@ func currentBranchPushTargetsOnlyItsConfiguredUpstream(_ pushDefault: String) as
     store.requestCommit(repository)
     #expect(store.commitConsentRepository == nil)
     #expect(store.commitFlowError == CommitFlowError.unresolvedConflicts.localizedDescription)
+    #expect(store.actionErrorLocation == .window)
 
     #expect(throws: CommitFlowError.self) {
         try CommitService.commit(repository: repository, message: "Complete merge", expectedFingerprint: reviewed.fingerprint)
@@ -543,7 +611,6 @@ func pendingCommitKeepsItsDraftUntilGitFinishes(_ hookExitCode: Int) async throw
     let fixture = try CommitFixture()
     try fixture.write("file.txt", "Submitted content\n")
     let repository = try await fixture.snapshot()
-    let context = try CommitService.context(for: repository)
     let hooks = fixture.root.appendingPathComponent(".git/hooks")
     let release = fixture.root.appendingPathComponent(".git/commit-release")
     let started = fixture.root.appendingPathComponent(".git/commit-started")
@@ -564,8 +631,8 @@ func pendingCommitKeepsItsDraftUntilGitFinishes(_ hookExitCode: Int) async throw
     defer { try? Data().write(to: release) }
     let store = RepositoryStore()
     store.roots = []
-    store.commitDraft = CommitDraft(repository: repository, fingerprint: context.fingerprint, model: "Manual", summary: "Fixture")
-    store.commitMessage = "Save submitted message"
+    try await prepareManualDraft(store, for: repository)
+    store.updateCommitMessage("Save submitted message")
     store.commitDraftMessage()
     for _ in 0..<500 {
         if FileManager.default.fileExists(atPath: started.path) { break }
@@ -595,9 +662,14 @@ func pendingCommitKeepsItsDraftUntilGitFinishes(_ hookExitCode: Int) async throw
         #expect(store.commitFlowError != nil)
         #expect(store.commitDraft?.repository.id == repository.id)
         #expect(store.commitMessage == "Save submitted message")
+        #expect(store.actionErrorLocation == .commitDraft)
+        // The inactive window presenter must not swallow the sheet's error.
+        store.dismissCommitError(from: .window)
+        #expect(store.commitFlowError != nil && store.commitDraft != nil)
         // After resolving the hook failure, retry the retained draft directly.
         try fixture.git(["config", "core.hooksPath", "/dev/null"])
-        store.commitFlowError = nil
+        store.dismissCommitError(from: .commitDraft)
+        #expect(store.commitFlowError == nil && store.commitDraft != nil)
         store.commitDraftMessage()
         for _ in 0..<500 {
             if !store.isCommitting { break }
@@ -621,7 +693,6 @@ func pendingCommitKeepsItsDraftUntilGitFinishes(_ hookExitCode: Int) async throw
     let base = try fixture.git(["rev-parse", "HEAD"])
     try fixture.write("file.txt", "Submitted content\n")
     let repository = try await fixture.snapshot()
-    let context = try CommitService.context(for: repository)
     let hooks = fixture.root.appendingPathComponent(".git/hooks")
     let hook = hooks.appendingPathComponent("pre-commit")
     try """
@@ -634,8 +705,8 @@ func pendingCommitKeepsItsDraftUntilGitFinishes(_ hookExitCode: Int) async throw
     try fixture.git(["config", "core.hooksPath", hooks.path])
     let store = RepositoryStore()
     store.roots = []
-    store.commitDraft = CommitDraft(repository: repository, fingerprint: context.fingerprint, model: "Manual", summary: "Fixture")
-    store.commitMessage = "Save submitted message"
+    try await prepareManualDraft(store, for: repository)
+    store.updateCommitMessage("Save submitted message")
     store.commitDraftMessage()
     for _ in 0..<500 {
         if !store.isCommitting { break }
@@ -644,7 +715,7 @@ func pendingCommitKeepsItsDraftUntilGitFinishes(_ hookExitCode: Int) async throw
     try #require(!store.isCommitting && store.commitFlowError != nil)
 
     try fixture.git(["config", "core.hooksPath", "/dev/null"])
-    store.commitFlowError = nil
+    store.dismissCommitError()
     store.commitDraftMessage()
     for _ in 0..<500 {
         if !store.isCommitting { break }

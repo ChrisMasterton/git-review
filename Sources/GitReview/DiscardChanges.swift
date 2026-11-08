@@ -1,7 +1,7 @@
 import Foundation
 import GitReviewCore
 
-struct DiscardRequest: Identifiable {
+struct DiscardRequest: Identifiable, Sendable {
     let id = UUID()
     let repository: RepositorySnapshot
     let change: GitFileChange

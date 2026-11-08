@@ -484,6 +484,8 @@ enum BranchActionService {
     }
 }
 
+enum RepositoryActionErrorLocation { case window, commitDraft }
+
 enum RepositoryScope: String, CaseIterable, Identifiable {
     case attention
     case all
@@ -512,23 +514,13 @@ final class RepositoryStore: ObservableObject {
     @Published var scope: RepositoryScope = .attention
     @Published var sort: RepositorySort = .priority
     @Published var query = ""
-    @Published var isRefreshing = false
-    @Published var isCleaningBranches = false
-    @Published var worktreeToRemove: RepositorySnapshot?
-    @Published var isRemovingWorktree = false
-    @Published var isDiscardingChanges = false
+    @Published private(set) var refreshLifecycle = RepositoryRefresh()
+    @Published private(set) var operations = RepositoryOperations()
+    @Published private(set) var commitFlow = CommitFlow()
     @Published var cleanupResult: BranchCleanupResult?
-    @Published var commitConsentRepository: RepositorySnapshot?
-    @Published var commitDraft: CommitDraft?
-    @Published var commitMessage = ""
-    @Published var commitFlowError: String?
-    @Published var isGeneratingCommit = false
-    @Published var isCommitting = false
-    @Published var isPushing = false
-    @Published var isPulling = false
-    @Published var branchActionIDs: Set<String> = []
+    // This alert is shared by repository actions and may overlay a commit draft.
+    @Published private(set) var commitFlowError: String?
     @Published var statusText = "Add a folder to begin"
-    @Published var lastRefreshed: Date?
     @Published var fetchRemotes: Bool {
         didSet { defaults.set(fetchRemotes, forKey: Self.fetchKey) }
     }
@@ -536,16 +528,48 @@ final class RepositoryStore: ObservableObject {
     private static let rootsKey = "repositoryRoots"
     private static let fetchKey = "fetchRemotes"
     private let defaults: UserDefaults
-    private var autoRefreshTask: Task<Void, Never>?
+    private var autoRefresh: AutoRefreshState = .stopped
+    private let scanRepositories: @Sendable ([URL], Bool) async -> [RepositorySnapshot]
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        scanRepositories: @escaping @Sendable ([URL], Bool) async -> [RepositorySnapshot] = {
+            await RepositoryScanner.scan(roots: $0, fetchRemotes: $1)
+        }
+    ) {
         self.defaults = defaults
+        self.scanRepositories = scanRepositories
         roots = (defaults.stringArray(forKey: Self.rootsKey) ?? [])
             .map { URL(fileURLWithPath: $0).standardizedFileURL }
         fetchRemotes = defaults.object(forKey: Self.fetchKey) as? Bool ?? true
     }
 
-    deinit { autoRefreshTask?.cancel() }
+    deinit { autoRefresh.cancel() }
+
+    // Read-only projections keep UI presentation tied to the authoritative
+    // machines. All writes go through their guarded transitions below.
+    var isRefreshing: Bool { refreshLifecycle.isRefreshing }
+    var lastRefreshed: Date? { refreshLifecycle.lastRefreshed }
+    var isCleaningBranches: Bool { operations.isRunning(.branchCleanup) }
+    var worktreeToRemove: RepositorySnapshot? { operations.worktreeToRemove }
+    var isRemovingWorktree: Bool { operations.isRemovingWorktree }
+    var isDiscardingChanges: Bool { operations.isDiscardingChanges }
+    var isPushing: Bool { operations.isRunning(.push) }
+    var isPulling: Bool { operations.isRunning(.pull) }
+    var hasBranchActions: Bool { operations.hasBranchActions }
+    var commitConsentRepository: RepositorySnapshot? { commitFlow.consentRepository }
+    var commitDraft: CommitDraft? { commitFlow.review?.draft }
+    var commitMessage: String { commitFlow.review?.message ?? "" }
+    var isGeneratingCommit: Bool { commitFlow.isPreparing }
+    var isCommitting: Bool { commitFlow.isCommitting }
+    var actionErrorLocation: RepositoryActionErrorLocation? {
+        guard commitFlowError != nil else { return nil }
+        return commitDraft == nil ? .window : .commitDraft
+    }
+
+    private var operationContext: RepositoryOperations.Context {
+        RepositoryOperations.Context(isRefreshing: isRefreshing, hasCommitFlow: commitFlow.isActive)
+    }
 
     var selectedRepository: RepositorySnapshot? {
         repositories.first { $0.id == selectedRepositoryID }
@@ -553,9 +577,7 @@ final class RepositoryStore: ObservableObject {
 
     var repositoryGroups: [RepositoryGroup] { RepositoryGroup.grouping(repositories) }
     var canRequestWorktreeRemoval: Bool {
-        !isDiscardingChanges && !isRefreshing && !isRemovingWorktree && !isCleaningBranches && branchActionIDs.isEmpty &&
-        !isGeneratingCommit && !isCommitting && !isPushing && !isPulling &&
-        commitDraft == nil && commitConsentRepository == nil
+        operations.canRequestWorktreeRemoval(in: operationContext)
     }
     var selectedGroup: RepositoryGroup? {
         guard let selectedRepository else { return nil }
@@ -588,14 +610,15 @@ final class RepositoryStore: ObservableObject {
     }
 
     func start() {
-        guard autoRefreshTask == nil else { return }
+        guard case .stopped = autoRefresh else { return }
         if !roots.isEmpty { refresh() }
-        autoRefreshTask = Task { [weak self] in
+        autoRefresh = .running(Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(300))
+                do { try await Task.sleep(for: .seconds(300)) }
+                catch { return }
                 self?.refresh()
             }
-        }
+        })
     }
 
     func addRoots() {
@@ -623,29 +646,30 @@ final class RepositoryStore: ObservableObject {
     }
 
     func refresh() {
-        guard !isDiscardingChanges, !isRefreshing, !isRemovingWorktree, worktreeToRemove == nil else { return }
+        guard operations.allowsRefresh, !isRefreshing else { return }
         guard !roots.isEmpty else {
             repositories = []
             selectedRepositoryID = nil
             statusText = "Add a folder to begin"
             return
         }
-        isRefreshing = true
-        statusText = fetchRemotes ? "Fetching remotes and checking repositories..." : "Checking repositories..."
-        let rootsToScan = roots
-        let shouldFetch = fetchRemotes
+        guard let request = refreshLifecycle.begin(roots: roots, fetchRemotes: fetchRemotes) else { return }
+        statusText = request.fetchRemotes ? "Fetching remotes and checking repositories..." : "Checking repositories..."
         Task {
-            let next = await RepositoryScanner.scan(roots: rootsToScan, fetchRemotes: shouldFetch)
-            isRefreshing = false
-            guard roots == rootsToScan else {
+            let next = await scanRepositories(request.roots, request.fetchRemotes)
+            switch refreshLifecycle.finish(request, currentRoots: roots) {
+            case .ignored:
+                return
+            case .restart:
                 refresh()
                 return
+            case .publish:
+                break
             }
             repositories = next
             if let selectedRepositoryID, !next.contains(where: { $0.id == selectedRepositoryID }) {
                 self.selectedRepositoryID = nil
             }
-            lastRefreshed = Date()
             if next.isEmpty {
                 statusText = "No Git repositories found"
             } else if attentionCount == 0 {
@@ -657,15 +681,14 @@ final class RepositoryStore: ObservableObject {
     }
 
     func cleanupGoneBranches() {
-        guard !isDiscardingChanges, !isRemovingWorktree, worktreeToRemove == nil else { return }
-        guard !isCleaningBranches, goneUpstreamBranchCount > 0 else { return }
-        isCleaningBranches = true
+        guard goneUpstreamBranchCount > 0,
+              let ticket = operations.begin(.cleanupBranches(repositories), in: operationContext) else { return }
         statusText = "Safely deleting merged branches with gone upstreams..."
         let repositoriesToClean = repositories
         Task {
             let result = await RepositoryScanner.cleanupGoneBranches(in: repositoriesToClean)
             cleanupResult = result
-            isCleaningBranches = false
+            operations.finish(ticket)
             statusText = result.summary
             refresh()
         }
@@ -676,7 +699,7 @@ final class RepositoryStore: ObservableObject {
     }
 
     func requestCommit(_ repository: RepositorySnapshot) {
-        guard !isDiscardingChanges, !isRemovingWorktree, worktreeToRemove == nil else { return }
+        guard operations.allowsRepositoryActions, !commitFlow.isActive else { return }
         guard repository.conflictCount == 0 else {
             commitFlowError = CommitFlowError.unresolvedConflicts.localizedDescription
             return
@@ -685,77 +708,79 @@ final class RepositoryStore: ObservableObject {
             commitFlowError = CommitFlowError.noChanges.localizedDescription
             return
         }
-        commitConsentRepository = repository
+        commitFlow.requestConsent(for: repository)
     }
 
     func cancelCommitConsent() {
-        commitConsentRepository = nil
+        commitFlow.cancelConsent()
     }
 
     func writeManualCommitMessage() {
-        guard let repository = commitConsentRepository else { return }
-        commitConsentRepository = nil
-        isGeneratingCommit = true
-        statusText = "Preparing a commit draft for \(repository.name)..."
-        Task {
-            defer { isGeneratingCommit = false }
-            do {
-                let context = try await Task.detached(priority: .userInitiated) {
-                    try CommitService.context(for: repository)
-                }.value
-                commitDraft = CommitDraft(repository: repository, fingerprint: context.fingerprint,
-                                          model: "Manual", summary: "Local draft · No data sent")
-                commitMessage = ""
-                statusText = "Write your commit message"
-            } catch {
-                commitFlowError = error.localizedDescription
-                statusText = "Could not prepare commit draft"
-            }
-        }
+        prepareCommit(.manual)
     }
 
     func generateCommitMessage() {
-        guard let repository = commitConsentRepository else { return }
-        commitConsentRepository = nil
-        isGeneratingCommit = true
-        statusText = "Generating a commit message for \(repository.name)..."
+        prepareCommit(.ai)
+    }
 
+    private func prepareCommit(_ method: CommitFlow.Method) {
+        guard let preparation = commitFlow.beginPreparation(method) else { return }
+        let repository = preparation.repository
+        switch method {
+        case .manual: statusText = "Preparing a commit draft for \(repository.name)..."
+        case .ai: statusText = "Generating a commit message for \(repository.name)..."
+        }
         Task {
             do {
-                let configuration = await Task.detached(priority: .userInitiated) {
-                    OpenRouterConfiguration.load()
-                }.value
-                guard let apiKey = configuration.apiKey else { throw CommitFlowError.noAPIKey }
-                let context = try await Task.detached(priority: .userInitiated) {
-                    try CommitService.context(for: repository)
-                }.value
-                let generated = try await CommitService.generateMessage(context: context, apiKey: apiKey, model: configuration.model)
-                commitDraft = CommitDraft(
-                    repository: repository,
-                    fingerprint: context.fingerprint,
-                    model: generated.model,
-                    summary: context.summary
-                )
-                commitMessage = generated.message
-                statusText = "Review the generated commit message"
+                let draft: CommitDraft
+                let message: String
+                let reviewStatus: String
+                switch preparation.method {
+                case .manual:
+                    let context = try await Task.detached(priority: .userInitiated) {
+                        try CommitService.context(for: repository)
+                    }.value
+                    draft = CommitDraft(repository: repository, fingerprint: context.fingerprint,
+                                        model: "Manual", summary: "Local draft · No data sent")
+                    message = ""
+                    reviewStatus = "Write your commit message"
+                case .ai:
+                    let configuration = await Task.detached(priority: .userInitiated) {
+                        OpenRouterConfiguration.load()
+                    }.value
+                    guard let apiKey = configuration.apiKey else { throw CommitFlowError.noAPIKey }
+                    let context = try await Task.detached(priority: .userInitiated) {
+                        try CommitService.context(for: repository)
+                    }.value
+                    let generated = try await CommitService.generateMessage(context: context, apiKey: apiKey, model: configuration.model)
+                    draft = CommitDraft(repository: repository, fingerprint: context.fingerprint,
+                                        model: generated.model, summary: context.summary)
+                    message = generated.message
+                    reviewStatus = "Review the generated commit message"
+                }
+                guard commitFlow.finishPreparation(preparation, draft: draft, message: message) else { return }
+                statusText = reviewStatus
             } catch {
+                guard commitFlow.failPreparation(preparation) else { return }
                 commitFlowError = error.localizedDescription
-                statusText = "Commit message generation failed"
+                switch preparation.method {
+                case .manual: statusText = "Could not prepare commit draft"
+                case .ai: statusText = "Commit message generation failed"
+                }
             }
-            isGeneratingCommit = false
         }
     }
 
+    func updateCommitMessage(_ message: String) { commitFlow.editMessage(message) }
+
     func cancelCommitDraft() {
-        guard !isCommitting else { return }
-        commitDraft = nil
-        commitMessage = ""
+        commitFlow.cancelReview()
     }
 
     func commitDraftMessage() {
-        guard let draft = commitDraft, !isCommitting else { return }
-        let message = commitMessage
-        isCommitting = true
+        guard let submission = commitFlow.beginCommit() else { return }
+        let draft = submission.review.draft
+        let message = submission.review.message
         statusText = "Staging and committing \(draft.repository.name)..."
 
         Task {
@@ -767,30 +792,32 @@ final class RepositoryStore: ObservableObject {
                         expectedFingerprint: draft.fingerprint
                     )
                 }.value
-                commitDraft = nil
-                commitMessage = ""
+                guard commitFlow.finishCommit(submission) else { return }
                 statusText = result
-                isCommitting = false
                 refresh()
             } catch {
-                if case let CommitFlowError.commitRejected(_, retryFingerprint) = error {
-                    commitDraft?.fingerprint = retryFingerprint
+                let retryFingerprint: String?
+                if case let CommitFlowError.commitRejected(_, fingerprint) = error {
+                    // A hook rejection may retry the reviewed staged contents.
+                    retryFingerprint = fingerprint
+                } else {
+                    retryFingerprint = nil
                 }
+                guard commitFlow.failCommit(submission, retryFingerprint: retryFingerprint) else { return }
                 commitFlowError = error.localizedDescription
                 statusText = "Commit failed"
-                isCommitting = false
             }
         }
     }
 
     func push(_ repository: RepositorySnapshot) {
-        guard !isDiscardingChanges, !isRemovingWorktree, worktreeToRemove == nil else { return }
-        guard !isPushing else { return }
+        let operation = RepositoryOperations.Request.push(repository)
+        guard operations.canBegin(operation, in: operationContext) else { return }
         guard repository.currentBranchNeedsPush else {
             commitFlowError = "The current branch has no commits waiting to be pushed."
             return
         }
-        isPushing = true
+        guard let ticket = operations.begin(operation, in: operationContext) else { return }
         statusText = "Pushing \(repository.branch) from \(repository.name)..."
         Task {
             do {
@@ -802,19 +829,19 @@ final class RepositoryStore: ObservableObject {
                 commitFlowError = error.localizedDescription
                 statusText = "Push failed"
             }
-            isPushing = false
+            operations.finish(ticket)
             refresh()
         }
     }
 
     func pull(_ repository: RepositorySnapshot) {
-        guard !isDiscardingChanges, !isRemovingWorktree, worktreeToRemove == nil else { return }
-        guard !isPulling else { return }
+        let operation = RepositoryOperations.Request.pull(repository)
+        guard operations.canBegin(operation, in: operationContext) else { return }
         guard repository.changes.isEmpty else {
             commitFlowError = "Commit or discard local changes before pulling. Nothing was changed."
             return
         }
-        isPulling = true
+        guard let ticket = operations.begin(operation, in: operationContext) else { return }
         statusText = "Pulling \(repository.name) with fast-forward only..."
         Task {
             do {
@@ -826,24 +853,22 @@ final class RepositoryStore: ObservableObject {
                 commitFlowError = error.localizedDescription
                 statusText = "Pull failed"
             }
-            isPulling = false
+            operations.finish(ticket)
             refresh()
         }
     }
 
-    func dismissCommitError() {
+    func dismissCommitError(from location: RepositoryActionErrorLocation? = nil) {
+        guard location == nil || location == actionErrorLocation else { return }
         commitFlowError = nil
     }
 
     func isBranchActionInProgress(repository: RepositorySnapshot, branch: BranchTrackingStatus) -> Bool {
-        branchActionIDs.contains(branchActionID(repository: repository, branch: branch))
+        operations.isRunning(.branch(.init(repository: repository, branch: branch)))
     }
 
     func cleanupBranch(repository: RepositorySnapshot, branch: BranchTrackingStatus, force: Bool = false) {
-        guard !isDiscardingChanges, !isRemovingWorktree, worktreeToRemove == nil else { return }
-        let actionID = branchActionID(repository: repository, branch: branch)
-        guard !branchActionIDs.contains(actionID) else { return }
-        branchActionIDs.insert(actionID)
+        guard let ticket = operations.begin(.deleteBranch(repository, branch, force: force), in: operationContext) else { return }
         statusText = "Deleting \(branch.name)..."
         Task {
             do {
@@ -851,10 +876,10 @@ final class RepositoryStore: ObservableObject {
                     try BranchActionService.deleteSafely(repository: repository, branch: branch, force: force)
                 }.value
                 statusText = result
-                branchActionIDs.remove(actionID)
+                operations.finish(ticket)
                 refresh()
             } catch {
-                branchActionIDs.remove(actionID)
+                operations.finish(ticket)
                 commitFlowError = error.localizedDescription
                 statusText = "Branch cleanup failed"
             }
@@ -862,10 +887,7 @@ final class RepositoryStore: ObservableObject {
     }
 
     func pushBranch(repository: RepositorySnapshot, branch: BranchTrackingStatus) {
-        guard !isDiscardingChanges, !isRemovingWorktree, worktreeToRemove == nil else { return }
-        let actionID = branchActionID(repository: repository, branch: branch)
-        guard !branchActionIDs.contains(actionID) else { return }
-        branchActionIDs.insert(actionID)
+        guard let ticket = operations.begin(.pushBranch(repository, branch), in: operationContext) else { return }
         statusText = "Pushing \(branch.name)..."
         Task {
             do {
@@ -873,10 +895,10 @@ final class RepositoryStore: ObservableObject {
                     try BranchActionService.push(repository: repository, branch: branch)
                 }.value
                 statusText = result
-                branchActionIDs.remove(actionID)
+                operations.finish(ticket)
                 refresh()
             } catch {
-                branchActionIDs.remove(actionID)
+                operations.finish(ticket)
                 commitFlowError = error.localizedDescription
                 statusText = "Branch push failed"
             }
@@ -891,13 +913,13 @@ final class RepositoryStore: ObservableObject {
             commitFlowError = reason
             return
         }
-        worktreeToRemove = checkout
+        operations.requestWorktreeRemoval(checkout, in: operationContext)
     }
 
+    func cancelWorktreeRemoval() { operations.cancelWorktreeRemoval() }
+
     func removeWorktree(_ checkout: RepositorySnapshot) {
-        guard canRequestWorktreeRemoval, worktreeToRemove?.id == checkout.id else { return }
-        worktreeToRemove = nil
-        isRemovingWorktree = true
+        guard let ticket = operations.begin(.removeWorktree(checkout), in: operationContext) else { return }
         statusText = "Removing worktree at \(checkout.path.path)…"
         Task {
             do {
@@ -911,14 +933,13 @@ final class RepositoryStore: ObservableObject {
             } catch {
                 commitFlowError = error.localizedDescription
             }
-            isRemovingWorktree = false
+            operations.finish(ticket)
             refresh()
         }
     }
 
     func discardChanges(_ request: DiscardRequest) {
-        guard canRequestWorktreeRemoval, worktreeToRemove == nil else { return }
-        isDiscardingChanges = true
+        guard let ticket = operations.begin(.discard(request), in: operationContext) else { return }
         statusText = "Discarding \(request.change.path)…"
         Task {
             do {
@@ -926,14 +947,13 @@ final class RepositoryStore: ObservableObject {
                     try DiscardChanges.discard(repository: request.repository, change: request.change)
                 }.value
             } catch { commitFlowError = error.localizedDescription }
-            isDiscardingChanges = false
+            operations.finish(ticket)
             refresh()
         }
     }
 
     func clearMissingWorktrees(_ checkouts: [RepositorySnapshot]) {
-        guard canRequestWorktreeRemoval, !checkouts.isEmpty else { return }
-        isRemovingWorktree = true
+        guard let ticket = operations.begin(.clearMissingWorktrees(checkouts), in: operationContext) else { return }
         statusText = "Clearing missing worktree registrations…"
         Task {
             do {
@@ -946,7 +966,7 @@ final class RepositoryStore: ObservableObject {
                 }
                 statusText = "Cleared \(removed.count) stale registrations"
             } catch { commitFlowError = error.localizedDescription }
-            isRemovingWorktree = false
+            operations.finish(ticket)
             refresh()
         }
     }
@@ -982,8 +1002,23 @@ final class RepositoryStore: ObservableObject {
         defaults.set(roots.map(\.path), forKey: Self.rootsKey)
     }
 
-    private func branchActionID(repository: RepositorySnapshot, branch: BranchTrackingStatus) -> String {
-        repository.commonDirectory.path + "\u{0}" + branch.name
+}
+
+/// Alerts must belong to the active sheet while a draft is open. A window-level
+/// alert is otherwise deferred by macOS until the user closes that draft.
+struct RepositoryActionErrorAlert: ViewModifier {
+    @EnvironmentObject private var store: RepositoryStore
+    let location: RepositoryActionErrorLocation
+
+    func body(content: Content) -> some View {
+        content.alert("Repository Action Could Not Be Completed", isPresented: Binding(
+            get: { store.actionErrorLocation == location },
+            set: { if !$0 { store.dismissCommitError(from: location) } }
+        )) {
+            Button("OK") { store.dismissCommitError(from: location) }
+        } message: {
+            Text(store.commitFlowError ?? "Unknown error")
+        }
     }
 }
 
@@ -1009,13 +1044,6 @@ struct ContentView: View {
         Binding(
             get: { store.commitDraft != nil },
             set: { if !$0 { store.cancelCommitDraft() } }
-        )
-    }
-
-    private var commitErrorPresented: Binding<Bool> {
-        Binding(
-            get: { store.commitFlowError != nil },
-            set: { if !$0 { store.dismissCommitError() } }
         )
     }
 
@@ -1073,7 +1101,7 @@ struct ContentView: View {
                     Label("Clean Gone Branches", systemImage: "trash")
                 }
                 .help("Safely delete merged local branches whose upstream branch is gone")
-                .disabled(store.goneUpstreamBranchCount == 0 || store.isRefreshing || store.isCleaningBranches || !store.branchActionIDs.isEmpty || store.isRemovingWorktree)
+                .disabled(store.goneUpstreamBranchCount == 0 || store.isRefreshing || store.isCleaningBranches || store.hasBranchActions || store.isRemovingWorktree)
                 Button { store.refresh() } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -1117,15 +1145,14 @@ struct ContentView: View {
         } message: {
             Text("Write the message yourself without sending data, or generate it with AI. AI sends redacted file summaries and short diff excerpts to OpenRouter, capped at 12,000 characters. New, deleted, and untracked file contents are omitted. Review the message before staging and committing all changes.")
         }
-        .alert("Repository Action Could Not Be Completed", isPresented: commitErrorPresented) {
-            Button("OK") { store.dismissCommitError() }
-        } message: {
-            Text(store.commitFlowError ?? "Unknown error")
-        }
+        .modifier(RepositoryActionErrorAlert(location: .window))
         .sheet(isPresented: commitDraftPresented) {
             CommitDraftSheet().environmentObject(store)
         }
-        .sheet(item: $store.worktreeToRemove) { checkout in
+        .sheet(item: Binding(
+            get: { store.worktreeToRemove },
+            set: { if $0 == nil { store.cancelWorktreeRemoval() } }
+        )) { checkout in
             WorktreeRemovalSheet(checkout: checkout).environmentObject(store)
         }
         .onAppear { store.start() }
@@ -1461,7 +1488,7 @@ struct CommitDraftSheet: View {
                     .foregroundStyle(.tertiary)
             }
 
-            TextEditor(text: $store.commitMessage)
+            TextEditor(text: Binding(get: { store.commitMessage }, set: { store.updateCommitMessage($0) }))
                 .font(.body.monospaced())
                 .disabled(store.isCommitting)
                 .scrollContentBackground(.hidden)
@@ -1494,6 +1521,7 @@ struct CommitDraftSheet: View {
         .padding(22)
         .frame(width: 620, height: 390)
         .interactiveDismissDisabled(store.isCommitting)
+        .modifier(RepositoryActionErrorAlert(location: .commitDraft))
     }
 }
 

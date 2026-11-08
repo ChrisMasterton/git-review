@@ -67,3 +67,21 @@ Enabling `diff.mnemonicPrefix` changed staged and unstaged headers for the same 
 Ruled-out probes: ordinary binary edits already change the tracked diff fingerprint through Git's blob IDs; tracked paths beginning with a space remain intact in the NUL-delimited status parser. Neither required a production change.
 
 Verification: `swift test --jobs 4` passed all 61 Swift Testing tests and 3 XCTest tests. Both smoke scripts passed, including real Git/Trash readback, and `scripts/build-app.sh` produced `.build/Git Review.app`. `git diff --check` passed. The focused test rebuild emitted the existing nonblocking cached `_SwiftConcurrencyShims` linker warning. Validation covered local source and disposable repositories; the app was not installed, and this run did not exercise the GUI, a hosted remote or OpenRouter.
+
+# Commit flow GUI verification
+
+2026-11-07: Exercised the packaged macOS app through its actual buttons, text editor, Escape handling and File menu. A separate app bundle identifier and UserDefaults domain watched two disposable repositories with local bare remotes. All test commits were confined to the `manual-flow` fixture; no OpenRouter request or hosted remote was used.
+
+Native reproduction exposed an error-presentation bug that store tests could not see: a rejected pre-commit hook retained the draft and re-enabled its buttons, but the error was invisible until the user cancelled that draft. The window-level alert was deferred behind the active sheet. A shared alert modifier now presents from the commit sheet while its draft exists, and from the window otherwise. Dismissal from an inactive presenter cannot clear the active error. Replaying the same real-hook failure on the rebuilt app displayed the hook's exact error over the retained draft; OK kept the message and allowed retry without closing the editor.
+
+Verified native journeys:
+
+- Cancel at the commit choice and after editing a manual draft, using both Cancel and Escape. HEAD, staged content and working-tree status remained unchanged. Reopening produced an empty editor with Commit disabled until text was entered.
+- Submit an exact multiline manual message with staged, unstaged and untracked changes. The sheet closed, the selected checkout showed no uncommitted files, and Git readback matched the message and all three reviewed file contents.
+- Refresh through File → Refresh Repositories while reviewing a draft. The message remained intact and the second repository's newly added files appeared after the sheet closed.
+- Hold a real pre-commit hook while refreshing. A controlled Git status hook in the second repository proved the scan entered and finished before the commit hook was released. Refresh disabled while scanning and re-enabled afterward, while the commit sheet retained its text and kept Cancel and Commit disabled. Escape and attempted typing did not dismiss or edit the submitted draft.
+- Reject the held commit, dismiss its now-visible error, remove the fixture rejection and retry the same draft. HEAD stayed unchanged on rejection; retry produced exactly one additional commit with the retained message and reviewed content, closed the sheet, and refreshed to a clean working tree. The fixture ended with three commits total: baseline, ordinary manual commit and successful retry.
+
+Regression protection: the existing real-hook retry test now also checks alert ownership, refusal of dismissal by the inactive window presenter, and retention of the draft when the sheet alert is dismissed. The conflict-rejection test checks window ownership when no draft exists. Native replay verifies the SwiftUI attachment itself; these store assertions alone do not prove alert visibility.
+
+Verification after the repair: all 69 Swift Testing tests and 3 XCTest tests passed with `swift test --jobs 4`, `scripts/build-app.sh` produced the app used for the successful native replay, and `git diff --check` passed. The temporary test app was closed and its isolated preference domain removed. The local run manifest and Git readback receipts are discoverable through `.build/ui-qa-current.json`; they are disposable evidence rather than repository fixtures.

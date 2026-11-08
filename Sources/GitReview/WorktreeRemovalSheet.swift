@@ -25,7 +25,7 @@ struct WorktreeRemovalSheet: View {
                  : "The local branch and its commits are kept. Locked worktrees cannot be removed.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
-                Button("Cancel", role: .cancel) { store.worktreeToRemove = nil }
+                Button("Cancel", role: .cancel) { store.cancelWorktreeRemoval() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Remove Worktree", role: .destructive) { store.removeWorktree(checkout) }
