@@ -41,12 +41,15 @@ private func prepareManualDraft(_ store: RepositoryStore, for repository: Reposi
 
 @Test @MainActor func manualCommitCanRecoverFromPreparationFailureAndKeepItsReviewAcrossRefresh() async throws {
     let fixture = try CommitFixture()
+    let remote = fixture.root.appendingPathExtension("git")
+    defer { try? FileManager.default.removeItem(at: remote) }
+    try fixture.git(["remote", "add", "origin", remote.path])
     try fixture.write("file.txt", "Reviewed content\n")
     let repository = try await fixture.snapshot()
     let suite = "git-review-commit-workflow-tests-\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
-    defaults.set(false, forKey: "fetchRemotes")
+    defaults.set(true, forKey: "fetchRemotes")
     let store = RepositoryStore(defaults: defaults)
     store.roots = [fixture.root]
 
@@ -76,6 +79,8 @@ private func prepareManualDraft(_ store: RepositoryStore, for repository: Reposi
     }
     try #require(!store.isRefreshing)
     #expect(store.commitMessage == "Save reviewed content" && store.commitDraft?.fingerprint == fingerprint)
+    let fetchWarning = try #require(store.repositories.first?.fetchError)
+    try fixture.git(["init", "--bare", remote.path])
     store.commitDraftMessage()
     // Sheet dismissal, duplicate submission, and text binding events cannot
     // change the review while its Git effect owns the submitted contents.
@@ -91,8 +96,17 @@ private func prepareManualDraft(_ store: RepositoryStore, for repository: Reposi
     #expect(store.commitDraft == nil && store.commitMessage.isEmpty)
     #expect(store.selectedRepository == nil)
     #expect(store.repositories.first?.changes.isEmpty == true)
+    #expect(store.repositories.first?.fetchError == fetchWarning)
     #expect(try fixture.git(["log", "-1", "--format=%B"]) == "Save reviewed content")
     #expect(try fixture.git(["show", "HEAD:file.txt"]) == "Reviewed content")
+
+    store.refresh()
+    for _ in 0..<500 {
+        if !store.isRefreshing { break }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(!store.isRefreshing)
+    #expect(store.repositories.first?.fetchError == nil)
 }
 
 @Test(arguments: [false, true])

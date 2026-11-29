@@ -172,6 +172,29 @@ private func workflowCheckout(_ name: String = "main") -> RepositorySnapshot {
     #expect(refresh.lastRefreshed == completedAt)
 }
 
+@Test func localRescansWaitForOlderScansAndPreserveConfiguredRefreshes() throws {
+    let roots = [workflowCheckout().path]
+    var refresh = RepositoryRefresh()
+    let started = refresh.begin(roots: roots, fetchRemotes: true)
+    let initial = try #require(started)
+
+    #expect(refresh.begin(roots: roots, fetchRemotes: true, mode: .afterCommitOrPull) == nil)
+    #expect(refresh.finish(initial, currentRoots: roots) == .publish)
+    let localMode = try #require(refresh.pendingMode)
+    let queuedLocal = refresh.begin(roots: roots, fetchRemotes: true, mode: localMode)
+    let local = try #require(queuedLocal)
+    #expect(!local.fetchRemotes)
+
+    #expect(refresh.begin(roots: roots, fetchRemotes: true) == nil)
+    #expect(refresh.begin(roots: roots, fetchRemotes: true, mode: .afterCommitOrPull) == nil)
+    #expect(refresh.finish(local, currentRoots: roots) == .publish)
+    let configuredMode = try #require(refresh.pendingMode)
+    let queuedConfigured = refresh.begin(roots: roots, fetchRemotes: true, mode: configuredMode)
+    let configured = try #require(queuedConfigured)
+    #expect(configured.fetchRemotes)
+    #expect(refresh.pendingMode == nil)
+}
+
 private actor ControlledScanner {
     struct Query: Sendable {
         let roots: [URL]

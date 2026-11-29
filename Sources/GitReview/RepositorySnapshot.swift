@@ -38,7 +38,7 @@ struct RepositorySnapshot: Identifiable, Equatable, Sendable {
     let lastCommitHash: String?
     let lastCommitAge: String?
     let lastCommitSubject: String?
-    let fetchError: String?
+    var fetchError: String?
     let statusError: String?
 
     var hasMissingDirectory: Bool { CheckoutFolder.isMissing(path) }

@@ -645,18 +645,21 @@ final class RepositoryStore: ObservableObject {
         refresh()
     }
 
-    func refresh() {
-        guard operations.allowsRefresh, !isRefreshing else { return }
-        guard !roots.isEmpty else {
-            repositories = []
-            selectedRepositoryID = nil
-            statusText = "Add a folder to begin"
+    func refresh() { refresh(.configured) }
+
+    private func refresh(_ mode: RepositoryRefresh.Mode) {
+        guard operations.allowsRefresh else { return }
+        guard let request = refreshLifecycle.begin(roots: roots, fetchRemotes: fetchRemotes, mode: mode) else {
+            if !isRefreshing {
+                repositories = []
+                selectedRepositoryID = nil
+                statusText = "Add a folder to begin"
+            }
             return
         }
-        guard let request = refreshLifecycle.begin(roots: roots, fetchRemotes: fetchRemotes) else { return }
         statusText = request.fetchRemotes ? "Fetching remotes and checking repositories..." : "Checking repositories..."
         Task {
-            let next = await scanRepositories(request.roots, request.fetchRemotes)
+            var next = await scanRepositories(request.roots, request.fetchRemotes)
             switch refreshLifecycle.finish(request, currentRoots: roots) {
             case .ignored:
                 return
@@ -665,6 +668,16 @@ final class RepositoryStore: ObservableObject {
                 return
             case .publish:
                 break
+            }
+            if request.mode == .afterCommitOrPull {
+                // A local scan has no new fetch result. Linked checkouts share
+                // the last warning, including worktrees discovered by this scan.
+                let warnings = Dictionary(repositories.compactMap { repository in
+                    repository.fetchError.map { (repository.commonDirectory, $0) }
+                }, uniquingKeysWith: { first, _ in first })
+                for index in next.indices {
+                    next[index].fetchError = warnings[next[index].commonDirectory]
+                }
             }
             repositories = next
             if let selectedRepositoryID, !next.contains(where: { $0.id == selectedRepositoryID }) {
@@ -676,6 +689,9 @@ final class RepositoryStore: ObservableObject {
                 statusText = "All \(repositoryGroups.count) repositories are up to date"
             } else {
                 statusText = "\(attentionCount) of \(repositoryGroups.count) repositories need attention"
+            }
+            if let pendingMode = refreshLifecycle.pendingMode {
+                refresh(pendingMode)
             }
         }
     }
@@ -794,7 +810,7 @@ final class RepositoryStore: ObservableObject {
                 }.value
                 guard commitFlow.finishCommit(submission) else { return }
                 statusText = result
-                refresh()
+                refresh(.afterCommitOrPull)
             } catch {
                 let retryFingerprint: String?
                 if case let CommitFlowError.commitRejected(_, fingerprint) = error {
@@ -854,7 +870,7 @@ final class RepositoryStore: ObservableObject {
                 statusText = "Pull failed"
             }
             operations.finish(ticket)
-            refresh()
+            refresh(.afterCommitOrPull)
         }
     }
 
