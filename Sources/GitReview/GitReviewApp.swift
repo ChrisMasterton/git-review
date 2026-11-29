@@ -59,6 +59,11 @@ struct CommitDraft: Sendable {
     let summary: String
 }
 
+struct PushResult: Sendable {
+    let message: String
+    let destinations: Set<GitRemoteLocation>
+}
+
 enum CommitFlowError: LocalizedError {
     case noAPIKey
     case noChanges
@@ -66,6 +71,7 @@ enum CommitFlowError: LocalizedError {
     case changedSinceGeneration
     case changedWhileStaging
     case commitRejected(String, retryFingerprint: String)
+    case pushRejected(String, destinations: Set<GitRemoteLocation>)
     case command(String)
     case invalidResponse(String)
 
@@ -81,7 +87,8 @@ enum CommitFlowError: LocalizedError {
             return "The repository changed after the commit draft was opened. Nothing was staged or committed. Refresh and open a new commit draft."
         case .changedWhileStaging:
             return "The repository changed while Git Review was staging files, so the commit was aborted rather than commit unverified edits. Nothing was committed; review the staged changes before committing manually."
-        case let .commitRejected(detail, _), let .command(detail), let .invalidResponse(detail):
+        case let .commitRejected(detail, _), let .pushRejected(detail, _),
+             let .command(detail), let .invalidResponse(detail):
             return detail
         }
     }
@@ -280,7 +287,7 @@ enum CommitService {
         return pull.output.isEmpty ? "Repository is already up to date" : pull.output.split(separator: "\n").last.map(String.init) ?? "Pull complete"
     }
 
-    static func push(repository: RepositorySnapshot) throws -> String {
+    static func push(repository: RepositorySnapshot) throws -> PushResult {
         try requireCheckout(repository)
         let branchName = try currentBranch(for: repository)
         return try BranchActionService.push(repository: repository, branchName: branchName)
@@ -440,7 +447,7 @@ enum BranchActionService {
         return "Deleted merged branch \(branch.name)"
     }
 
-    static func push(repository: RepositorySnapshot, branch: BranchTrackingStatus) throws -> String {
+    static func push(repository: RepositorySnapshot, branch: BranchTrackingStatus) throws -> PushResult {
         guard branch.canPublish || branch.canPush else {
             throw CommitFlowError.command("\(branch.name) has no commits waiting to be pushed.")
         }
@@ -449,38 +456,40 @@ enum BranchActionService {
 
     /// Both Push surfaces target one explicit branch, independently of
     /// push.default, remote push refspecs, or tags with the same name.
-    fileprivate static func push(repository: RepositorySnapshot, branchName: String) throws -> String {
+    fileprivate static func push(repository: RepositorySnapshot, branchName: String) throws -> PushResult {
         try CommitService.requireCheckout(repository)
         let prefix = ["-C", repository.path.path]
         let source = "refs/heads/\(branchName)"
         let remoteResult = GitCommand.run(prefix + ["config", "--get", "branch.\(branchName).remote"])
-        if remoteResult.exitCode != 0 || remoteResult.output.isEmpty {
+        let publish = remoteResult.exitCode != 0 || remoteResult.output.isEmpty
+        let remote = publish ? "origin" : remoteResult.output
+        let target: String
+        if publish {
             let origin = GitCommand.run(prefix + ["remote", "get-url", "origin"])
             guard origin.exitCode == 0, !origin.output.isEmpty else {
                 throw CommitFlowError.command("No origin remote is configured for \(branchName).")
             }
-            let result = GitCommand.run(prefix + [
-                "push", "--set-upstream", "origin", "\(source):\(source)"
-            ])
-            guard result.exitCode == 0 else {
-                throw CommitFlowError.command(result.error.isEmpty ? "Git push failed for \(branchName)." : result.error)
+            target = source
+        } else {
+            let merge = GitCommand.run(prefix + ["config", "--get", "branch.\(branchName).merge"])
+            guard merge.exitCode == 0, merge.output.hasPrefix("refs/heads/") else {
+                throw CommitFlowError.command("No usable upstream is configured for \(branchName).")
             }
-            return "Published \(branchName) to origin/\(branchName)"
+            target = merge.output
         }
 
-        let mergeResult = GitCommand.run(prefix + ["config", "--get", "branch.\(branchName).merge"])
-        guard mergeResult.exitCode == 0, mergeResult.output.hasPrefix("refs/heads/") else {
-            throw CommitFlowError.command("No usable upstream is configured for \(branchName).")
-        }
-
-        let remoteBranch = String(mergeResult.output.dropFirst("refs/heads/".count))
-        let result = GitCommand.run(prefix + [
-            "push", remoteResult.output, "\(source):\(mergeResult.output)"
-        ])
+        let destinations = GitRemoteLocation.pushDestinations(for: remote, in: repository.path)
+        let options = publish ? ["--set-upstream"] : []
+        let result = GitCommand.run(prefix + ["push"] + options + ["--", remote, "\(source):\(target)"])
         guard result.exitCode == 0 else {
-            throw CommitFlowError.command(result.error.isEmpty ? "Git push failed for \(branchName)." : result.error)
+            throw CommitFlowError.pushRejected(
+                result.error.isEmpty ? "Git push failed for \(branchName)." : result.error,
+                destinations: destinations
+            )
         }
-        return "Pushed \(branchName) to \(remoteResult.output)/\(remoteBranch)"
+        let verb = publish ? "Published" : "Pushed"
+        let remoteBranch = target.dropFirst("refs/heads/".count)
+        return PushResult(message: "\(verb) \(branchName) to \(remote)/\(remoteBranch)", destinations: destinations)
     }
 }
 
@@ -529,12 +538,12 @@ final class RepositoryStore: ObservableObject {
     private static let fetchKey = "fetchRemotes"
     private let defaults: UserDefaults
     private var autoRefresh: AutoRefreshState = .stopped
-    private let scanRepositories: @Sendable ([URL], Bool) async -> [RepositorySnapshot]
+    private let scanRepositories: @Sendable ([URL], RepositoryRefresh.Scope) async -> [RepositorySnapshot]
 
     init(
         defaults: UserDefaults = .standard,
-        scanRepositories: @escaping @Sendable ([URL], Bool) async -> [RepositorySnapshot] = {
-            await RepositoryScanner.scan(roots: $0, fetchRemotes: $1)
+        scanRepositories: @escaping @Sendable ([URL], RepositoryRefresh.Scope) async -> [RepositorySnapshot] = {
+            await RepositoryScanner.scan(roots: $0, fetchScope: $1)
         }
     ) {
         self.defaults = defaults
@@ -645,11 +654,11 @@ final class RepositoryStore: ObservableObject {
         refresh()
     }
 
-    func refresh() { refresh(.configured) }
+    func refresh() { refresh(.all) }
 
-    private func refresh(_ mode: RepositoryRefresh.Mode) {
+    private func refresh(_ scope: RepositoryRefresh.Scope) {
         guard operations.allowsRefresh else { return }
-        guard let request = refreshLifecycle.begin(roots: roots, fetchRemotes: fetchRemotes, mode: mode) else {
+        guard let request = refreshLifecycle.begin(roots: roots, fetchRemotes: fetchRemotes, scope: scope) else {
             if !isRefreshing {
                 repositories = []
                 selectedRepositoryID = nil
@@ -657,9 +666,9 @@ final class RepositoryStore: ObservableObject {
             }
             return
         }
-        statusText = request.fetchRemotes ? "Fetching remotes and checking repositories..." : "Checking repositories..."
+        statusText = request.fetchScope == .local ? "Checking repositories..." : "Fetching remotes and checking repositories..."
         Task {
-            var next = await scanRepositories(request.roots, request.fetchRemotes)
+            var next = await scanRepositories(request.roots, request.fetchScope)
             switch refreshLifecycle.finish(request, currentRoots: roots) {
             case .ignored:
                 return
@@ -669,13 +678,12 @@ final class RepositoryStore: ObservableObject {
             case .publish:
                 break
             }
-            if request.mode == .afterCommitOrPull {
-                // A local scan has no new fetch result. Linked checkouts share
-                // the last warning, including worktrees discovered by this scan.
+            if request.scope != .all {
+                // A scoped scan cannot clear a warning from another remote.
                 let warnings = Dictionary(repositories.compactMap { repository in
                     repository.fetchError.map { (repository.commonDirectory, $0) }
                 }, uniquingKeysWith: { first, _ in first })
-                for index in next.indices {
+                for index in next.indices where next[index].fetchError == nil {
                     next[index].fetchError = warnings[next[index].commonDirectory]
                 }
             }
@@ -690,8 +698,8 @@ final class RepositoryStore: ObservableObject {
             } else {
                 statusText = "\(attentionCount) of \(repositoryGroups.count) repositories need attention"
             }
-            if let pendingMode = refreshLifecycle.pendingMode {
-                refresh(pendingMode)
+            if let pendingScope = refreshLifecycle.pendingScope {
+                refresh(pendingScope)
             }
         }
     }
@@ -810,7 +818,7 @@ final class RepositoryStore: ObservableObject {
                 }.value
                 guard commitFlow.finishCommit(submission) else { return }
                 statusText = result
-                refresh(.afterCommitOrPull)
+                refresh(.local)
             } catch {
                 let retryFingerprint: String?
                 if case let CommitFlowError.commitRejected(_, fingerprint) = error {
@@ -835,18 +843,8 @@ final class RepositoryStore: ObservableObject {
         }
         guard let ticket = operations.begin(operation, in: operationContext) else { return }
         statusText = "Pushing \(repository.branch) from \(repository.name)..."
-        Task {
-            do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try CommitService.push(repository: repository)
-                }.value
-                statusText = result
-            } catch {
-                commitFlowError = error.localizedDescription
-                statusText = "Push failed"
-            }
-            operations.finish(ticket)
-            refresh()
+        finishPush(ticket, failureStatus: "Push failed") {
+            try CommitService.push(repository: repository)
         }
     }
 
@@ -870,7 +868,7 @@ final class RepositoryStore: ObservableObject {
                 statusText = "Pull failed"
             }
             operations.finish(ticket)
-            refresh(.afterCommitOrPull)
+            refresh(.local)
         }
     }
 
@@ -905,19 +903,33 @@ final class RepositoryStore: ObservableObject {
     func pushBranch(repository: RepositorySnapshot, branch: BranchTrackingStatus) {
         guard let ticket = operations.begin(.pushBranch(repository, branch), in: operationContext) else { return }
         statusText = "Pushing \(branch.name)..."
+        finishPush(ticket, failureStatus: "Branch push failed") {
+            try BranchActionService.push(repository: repository, branch: branch)
+        }
+    }
+
+    private func finishPush(
+        _ ticket: RepositoryOperations.Ticket, failureStatus: String,
+        run: @escaping @Sendable () throws -> PushResult
+    ) {
         Task {
+            let destinations: Set<GitRemoteLocation>
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try BranchActionService.push(repository: repository, branch: branch)
-                }.value
-                statusText = result
-                operations.finish(ticket)
-                refresh()
+                let result = try await Task.detached(priority: .userInitiated, operation: run).value
+                statusText = result.message
+                destinations = result.destinations
             } catch {
-                operations.finish(ticket)
+                // Git can update one push URL before another fails.
+                if case let CommitFlowError.pushRejected(_, attempted) = error {
+                    destinations = attempted
+                } else {
+                    destinations = []
+                }
                 commitFlowError = error.localizedDescription
-                statusText = "Branch push failed"
+                statusText = failureStatus
             }
+            operations.finish(ticket)
+            refresh(.matching(destinations))
         }
     }
 

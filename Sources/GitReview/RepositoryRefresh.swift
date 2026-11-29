@@ -1,16 +1,18 @@
 import Foundation
 
 struct RepositoryRefresh: Sendable {
-    enum Mode: Sendable {
-        case configured
-        case afterCommitOrPull
+    enum Scope: Equatable, Sendable {
+        case all
+        case matching(Set<GitRemoteLocation>)
+
+        static let local = Self.matching([])
     }
 
     struct Request: Identifiable, Sendable {
         let id = UUID()
         let roots: [URL]
-        let fetchRemotes: Bool
-        let mode: Mode
+        let scope: Scope
+        let fetchScope: Scope
     }
 
     enum Phase: Sendable {
@@ -22,25 +24,31 @@ struct RepositoryRefresh: Sendable {
 
     private(set) var phase: Phase = .idle
     private(set) var lastRefreshed: Date?
-    private(set) var pendingMode: Mode?
+    private(set) var pendingScope: Scope?
 
     var isRefreshing: Bool {
         if case .scanning = phase { return true }
         return false
     }
 
-    mutating func begin(roots: [URL], fetchRemotes: Bool, mode: Mode = .configured) -> Request? {
+    mutating func begin(roots: [URL], fetchRemotes: Bool, scope: Scope = .all) -> Request? {
         if case let .scanning(active) = phase {
             // A scan already underway can miss a completed mutation. A configured
-            // refresh requested during a local rescan must still get its turn.
-            if pendingMode != .configured && (mode == .afterCommitOrPull || active.mode == .afterCommitOrPull) {
-                pendingMode = mode
+            // refresh requested during a scoped scan must still get its turn.
+            if scope == .all, active.scope == .all { return nil }
+            switch (pendingScope, scope) {
+            case (.all?, _), (_, .all):
+                pendingScope = .all
+            case let (.matching(pending)?, .matching(destinations)):
+                pendingScope = .matching(pending.union(destinations))
+            case (nil, _):
+                pendingScope = scope
             }
             return nil
         }
-        pendingMode = nil
+        pendingScope = nil
         guard !roots.isEmpty else { return nil }
-        let request = Request(roots: roots, fetchRemotes: mode == .configured && fetchRemotes, mode: mode)
+        let request = Request(roots: roots, scope: scope, fetchScope: fetchRemotes ? scope : .local)
         phase = .scanning(request)
         return request
     }

@@ -178,36 +178,54 @@ private func workflowCheckout(_ name: String = "main") -> RepositorySnapshot {
     let started = refresh.begin(roots: roots, fetchRemotes: true)
     let initial = try #require(started)
 
-    #expect(refresh.begin(roots: roots, fetchRemotes: true, mode: .afterCommitOrPull) == nil)
+    #expect(refresh.begin(roots: roots, fetchRemotes: true, scope: .local) == nil)
     #expect(refresh.finish(initial, currentRoots: roots) == .publish)
-    let localMode = try #require(refresh.pendingMode)
-    let queuedLocal = refresh.begin(roots: roots, fetchRemotes: true, mode: localMode)
+    let localScope = try #require(refresh.pendingScope)
+    let queuedLocal = refresh.begin(roots: roots, fetchRemotes: true, scope: localScope)
     let local = try #require(queuedLocal)
-    #expect(!local.fetchRemotes)
+    #expect(local.fetchScope == .local)
 
     #expect(refresh.begin(roots: roots, fetchRemotes: true) == nil)
-    #expect(refresh.begin(roots: roots, fetchRemotes: true, mode: .afterCommitOrPull) == nil)
+    #expect(refresh.begin(roots: roots, fetchRemotes: true, scope: .local) == nil)
     #expect(refresh.finish(local, currentRoots: roots) == .publish)
-    let configuredMode = try #require(refresh.pendingMode)
-    let queuedConfigured = refresh.begin(roots: roots, fetchRemotes: true, mode: configuredMode)
+    let configuredScope = try #require(refresh.pendingScope)
+    let queuedConfigured = refresh.begin(roots: roots, fetchRemotes: true, scope: configuredScope)
     let configured = try #require(queuedConfigured)
-    #expect(configured.fetchRemotes)
-    #expect(refresh.pendingMode == nil)
+    #expect(configured.fetchScope == .all)
+    #expect(refresh.pendingScope == nil)
+}
+
+@Test func overlappingPushRefreshesKeepBothDestinationsAndRespectFetchPreference() throws {
+    let roots = [workflowCheckout().path]
+    let origin = GitRemoteLocation.url("https://example.test/origin.git")
+    let other = GitRemoteLocation.url("https://example.test/other.git")
+    var refresh = RepositoryRefresh()
+    let started = refresh.begin(roots: roots, fetchRemotes: true, scope: .local)
+    let initial = try #require(started)
+
+    #expect(refresh.begin(roots: roots, fetchRemotes: true, scope: .matching([origin])) == nil)
+    #expect(refresh.begin(roots: roots, fetchRemotes: true, scope: .matching([other])) == nil)
+    #expect(refresh.finish(initial, currentRoots: roots) == .publish)
+    let pendingScope = try #require(refresh.pendingScope)
+    #expect(pendingScope == .matching([origin, other]))
+    let queued = refresh.begin(roots: roots, fetchRemotes: false, scope: pendingScope)
+    let request = try #require(queued)
+    #expect(request.fetchScope == .local)
 }
 
 private actor ControlledScanner {
     struct Query: Sendable {
         let roots: [URL]
-        let fetchRemotes: Bool
+        let fetchScope: RepositoryRefresh.Scope
     }
     private(set) var queries: [Query] = []
     private var pending: [Int: CheckedContinuation<[RepositorySnapshot], Never>] = [:]
     private var released = false
 
-    func scan(_ roots: [URL], fetchRemotes: Bool) async -> [RepositorySnapshot] {
+    func scan(_ roots: [URL], fetchScope: RepositoryRefresh.Scope) async -> [RepositorySnapshot] {
         guard !released else { return [] }
         let index = queries.count
-        queries.append(Query(roots: roots, fetchRemotes: fetchRemotes))
+        queries.append(Query(roots: roots, fetchScope: fetchScope))
         return await withCheckedContinuation { pending[index] = $0 }
     }
 
@@ -238,7 +256,7 @@ private func waitForWorkflow(_ condition: @MainActor () async -> Bool) async thr
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     defaults.set(false, forKey: "fetchRemotes")
-    let store = RepositoryStore(defaults: defaults, scanRepositories: { await scanner.scan($0, fetchRemotes: $1) })
+    let store = RepositoryStore(defaults: defaults, scanRepositories: { await scanner.scan($0, fetchScope: $1) })
     let original = workflowCheckout()
     let replacement = workflowCheckout("replacement")
     store.roots = [original.path, replacement.path]
@@ -254,8 +272,8 @@ private func waitForWorkflow(_ condition: @MainActor () async -> Bool) async thr
     try await waitForWorkflow { await scanner.queries.count == 2 }
     #expect(store.repositories == [original] && store.lastRefreshed == nil)
     let queries = await scanner.queries
-    #expect(queries[0].roots == [original.path, replacement.path] && !queries[0].fetchRemotes)
-    #expect(queries[1].roots == [replacement.path] && queries[1].fetchRemotes)
+    #expect(queries[0].roots == [original.path, replacement.path] && queries[0].fetchScope == .local)
+    #expect(queries[1].roots == [replacement.path] && queries[1].fetchScope == .all)
     await scanner.complete(1, with: [replacement])
     try await waitForWorkflow { !store.isRefreshing }
     #expect(store.repositories == [replacement] && store.selectedRepositoryID == nil)
@@ -268,7 +286,7 @@ private func waitForWorkflow(_ condition: @MainActor () async -> Bool) async thr
     let suite = "git-review-workflow-tests-\(UUID().uuidString)"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
-    let store = RepositoryStore(defaults: defaults, scanRepositories: { await scanner.scan($0, fetchRemotes: $1) })
+    let store = RepositoryStore(defaults: defaults, scanRepositories: { await scanner.scan($0, fetchScope: $1) })
     let checkout = workflowCheckout("linked")
     store.roots = [checkout.workspaceRoot]
     store.requestWorktreeRemoval(checkout)

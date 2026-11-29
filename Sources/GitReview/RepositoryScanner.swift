@@ -28,6 +28,12 @@ enum RepositoryScanner {
     static func scan(
         roots: [URL], fetchRemotes: Bool, command: GitCommandRunner = .live
     ) async -> [RepositorySnapshot] {
+        await scan(roots: roots, fetchScope: fetchRemotes ? .all : .local, command: command)
+    }
+
+    static func scan(
+        roots: [URL], fetchScope: RepositoryRefresh.Scope, command: GitCommandRunner = .live
+    ) async -> [RepositorySnapshot] {
         // Resolve identity before scheduling inspections: linked checkouts share
         // refs and must not fetch or enumerate branches concurrently with peers.
         var locations: [String: Location] = [:]
@@ -53,14 +59,14 @@ enum RepositoryScanner {
             var iterator = locations.values.sorted { $0.commonDirectory.path < $1.commonDirectory.path }.makeIterator()
             for _ in 0..<min(6, locations.count) {
                 if let location = iterator.next() {
-                    group.addTask { inspect(location, fetchRemotes: fetchRemotes, command: command) }
+                    group.addTask { inspect(location, fetchScope: fetchScope, command: command) }
                 }
             }
             var results: [RepositorySnapshot] = []
             while let snapshots = await group.next() {
                 results.append(contentsOf: snapshots)
                 if let location = iterator.next() {
-                    group.addTask { inspect(location, fetchRemotes: fetchRemotes, command: command) }
+                    group.addTask { inspect(location, fetchScope: fetchScope, command: command) }
                 }
             }
             return results.sorted { $0.path.path < $1.path.path }
@@ -170,7 +176,7 @@ enum RepositoryScanner {
     }
 
     private static func inspect(
-        _ location: Location, fetchRemotes: Bool, command: GitCommandRunner
+        _ location: Location, fetchScope: RepositoryRefresh.Scope, command: GitCommandRunner
     ) -> [RepositorySnapshot] {
         let source = location.paths[0]
         let prefix = ["-C", source.path, "-c", "core.quotePath=false"]
@@ -193,12 +199,7 @@ enum RepositoryScanner {
         var seen: Set<String> = []
         let worktrees = registered.filter { !$0.isBare && seen.insert(canonical($0.path).path).inserted }
 
-        let remotes = command.run(prefix + ["remote"])
-        var fetchError: String?
-        if fetchRemotes, remotes.exitCode == 0, !remotes.output.isEmpty {
-            let fetch = command.run(prefix + ["fetch", "--all", "--prune", "--quiet"], timeout: 600)
-            if fetch.exitCode != 0 { fetchError = fetch.error.isEmpty ? "Fetch failed" : fetch.error }
-        }
+        let fetchError = fetchRemotes(fetchScope, from: source, command: command)
         let rawBranches = command.run(prefix + [
             "for-each-ref",
             "--format=%(refname:lstrip=2)%09%(upstream:short)%09%(upstream:track)%09%(committerdate:unix)",
@@ -258,6 +259,33 @@ enum RepositoryScanner {
                 lastCommitSubject: commit.indices.contains(2) ? commit[2] : nil,
                 fetchError: fetchError, statusError: checkout.error
             )
+        }
+    }
+
+    private static func fetchRemotes(
+        _ scope: RepositoryRefresh.Scope, from checkout: URL, command: GitCommandRunner
+    ) -> String? {
+        guard scope != .local else { return nil }
+        let prefix = ["-C", checkout.path, "-c", "core.quotePath=false"]
+        let remotes = command.run(prefix + ["remote"])
+        guard remotes.exitCode == 0, !remotes.output.isEmpty else { return nil }
+        let fetch = prefix + ["fetch", "--prune", "--quiet"]
+        switch scope {
+        case .all:
+            let result = command.run(prefix + ["fetch", "--all", "--prune", "--quiet"], timeout: 600)
+            guard result.exitCode != 0 else { return nil }
+            return result.error.isEmpty ? "Fetch failed" : result.error
+        case let .matching(destinations):
+            let errors = remotes.output.split(separator: "\n").compactMap { name -> String? in
+                let remote = String(name)
+                let url = command.run(prefix + ["remote", "get-url", "--", remote])
+                guard url.exitCode == 0, !url.output.isEmpty,
+                      destinations.contains(GitRemoteLocation(url.output, relativeTo: checkout)) else { return nil }
+                let result = command.run(fetch + ["--", remote], timeout: 600)
+                guard result.exitCode != 0 else { return nil }
+                return result.error.isEmpty ? "Fetch failed for \(remote)" : result.error
+            }
+            return errors.isEmpty ? nil : errors.joined(separator: "\n")
         }
     }
 

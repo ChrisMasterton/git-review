@@ -153,6 +153,38 @@ private final class CommandRecorder: @unchecked Sendable {
     #expect(recorder.count("list") == 1)
 }
 
+@Test func pushRefreshFetchesMatchingRemotesByLocationAndPreservesRefspecs() async throws {
+    let fixture = try GitFixture()
+    let peer = fixture.watched.appendingPathComponent("peer")
+    let unrelated = fixture.directory.appendingPathComponent("archive.git")
+    let alias = fixture.directory.appendingPathComponent("shared alias.git")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: fixture.remote)
+    try fixture.git(["clone", "--branch", "main", "--origin", "mirror", fixture.remote.path, peer.path])
+    try fixture.git(["clone", "--bare", fixture.remote.path, unrelated.path])
+    try fixture.git(["-C", peer.path, "config", "url.\(alias.absoluteString).insteadOf", "fixture:shared"])
+    try fixture.git(["-C", peer.path, "remote", "set-url", "mirror", "fixture:shared"])
+    try fixture.git(["-C", peer.path, "remote", "add", "archive", unrelated.path])
+    try fixture.git(["-C", fixture.main.path, "remote", "set-url", "--push", "origin", fixture.remote.absoluteString])
+    _ = try fixture.addWorktree("watched/linked", branch: "linked")
+    try fixture.git(["-C", fixture.main.path, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Ahead"])
+
+    let before = await RepositoryScanner.scan(roots: [fixture.watched], fetchRemotes: false)
+    let source = try #require(before.first { $0.path.path == fixture.main.path })
+    let push = try CommitService.push(repository: source)
+    #expect(push.destinations == [.file(GitPath.canonical(fixture.remote))])
+
+    let recorder = CommandRecorder()
+    let after = await RepositoryScanner.scan(
+        roots: [fixture.watched], fetchScope: .matching(push.destinations), command: recorder.runner
+    )
+    let updated = try #require(after.first { $0.path.path == peer.path })
+    #expect(updated.upstream == "mirror/main")
+    #expect(updated.behind == 1)
+    #expect(updated.fetchError == nil)
+    #expect(recorder.count("fetch") == 2)
+    #expect(try fixture.git(["-C", peer.path, "for-each-ref", "refs/remotes/archive"]).isEmpty)
+}
+
 @Test func missingWorktreeRemainsVisibleAndPreventsCleanStatus() async throws {
     let fixture = try GitFixture()
     let missing = try fixture.addWorktree("external/missing")
