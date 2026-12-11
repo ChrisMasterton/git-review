@@ -518,7 +518,12 @@ enum RepositorySort: String, CaseIterable, Identifiable {
 @MainActor
 final class RepositoryStore: ObservableObject {
     @Published var roots: [URL] = []
-    @Published var repositories: [RepositorySnapshot] = []
+    @Published var repositories: [RepositorySnapshot] = [] {
+        didSet { repositoryGroups = RepositoryGroup.grouping(repositories) }
+    }
+    private(set) var repositoryGroups: [RepositoryGroup] = []
+    @Published private(set) var comparisonBranches: [String: String]
+    @Published var overviewFilter: ReviewFinding.Kind?
     @Published var selectedRepositoryID: RepositorySnapshot.ID?
     @Published var scope: RepositoryScope = .attention
     @Published var sort: RepositorySort = .priority
@@ -536,17 +541,19 @@ final class RepositoryStore: ObservableObject {
 
     private static let rootsKey = "repositoryRoots"
     private static let fetchKey = "fetchRemotes"
+    let macReports: MacReports
     private let defaults: UserDefaults
     private var autoRefresh: AutoRefreshState = .stopped
-    private let scanRepositories: @Sendable ([URL], RepositoryRefresh.Scope) async -> [RepositorySnapshot]
+    private static let basesKey = "comparisonBranches"
+    private let scanRepositories: (@Sendable ([URL], RepositoryRefresh.Scope) async -> [RepositorySnapshot])?
 
     init(
         defaults: UserDefaults = .standard,
-        scanRepositories: @escaping @Sendable ([URL], RepositoryRefresh.Scope) async -> [RepositorySnapshot] = {
-            await RepositoryScanner.scan(roots: $0, fetchScope: $1)
-        }
+        scanRepositories: (@Sendable ([URL], RepositoryRefresh.Scope) async -> [RepositorySnapshot])? = nil
     ) {
         self.defaults = defaults
+        macReports = MacReports(defaults: defaults)
+        comparisonBranches = defaults.dictionary(forKey: Self.basesKey) as? [String: String] ?? [:]
         self.scanRepositories = scanRepositories
         roots = (defaults.stringArray(forKey: Self.rootsKey) ?? [])
             .map { URL(fileURLWithPath: $0).standardizedFileURL }
@@ -584,7 +591,6 @@ final class RepositoryStore: ObservableObject {
         repositories.first { $0.id == selectedRepositoryID }
     }
 
-    var repositoryGroups: [RepositoryGroup] { RepositoryGroup.grouping(repositories) }
     var canRequestWorktreeRemoval: Bool {
         operations.canRequestWorktreeRemoval(in: operationContext)
     }
@@ -654,6 +660,13 @@ final class RepositoryStore: ObservableObject {
         refresh()
     }
 
+    func setComparisonBranch(_ ref: String?, for group: RepositoryGroup) {
+        guard !isRefreshing, operations.allowsRefresh else { return }
+        comparisonBranches[group.id] = ref
+        defaults.set(comparisonBranches, forKey: Self.basesKey)
+        refresh(.local)
+    }
+
     func refresh() { refresh(.all) }
 
     private func refresh(_ scope: RepositoryRefresh.Scope) {
@@ -661,6 +674,7 @@ final class RepositoryStore: ObservableObject {
         guard let request = refreshLifecycle.begin(roots: roots, fetchRemotes: fetchRemotes, scope: scope) else {
             if !isRefreshing {
                 repositories = []
+                macReports.refresh(groups: [])
                 selectedRepositoryID = nil
                 statusText = "Add a folder to begin"
             }
@@ -668,7 +682,12 @@ final class RepositoryStore: ObservableObject {
         }
         statusText = request.fetchScope == .local ? "Checking repositories..." : "Fetching remotes and checking repositories..."
         Task {
-            var next = await scanRepositories(request.roots, request.fetchScope)
+            var next: [RepositorySnapshot]
+            if let scanRepositories {
+                next = await scanRepositories(request.roots, request.fetchScope)
+            } else {
+                next = await RepositoryScanner.scan(roots: request.roots, fetchScope: request.fetchScope, bases: comparisonBranches)
+            }
             switch refreshLifecycle.finish(request, currentRoots: roots) {
             case .ignored:
                 return
@@ -678,23 +697,29 @@ final class RepositoryStore: ObservableObject {
             case .publish:
                 break
             }
-            if request.scope != .all {
+            if request.fetchScope != .all {
                 // A scoped scan cannot clear a warning from another remote.
                 let warnings = Dictionary(repositories.compactMap { repository in
                     repository.fetchError.map { (repository.commonDirectory, $0) }
                 }, uniquingKeysWith: { first, _ in first })
-                for index in next.indices where next[index].fetchError == nil {
-                    next[index].fetchError = warnings[next[index].commonDirectory]
+                let dates = Dictionary(uniqueKeysWithValues: repositoryGroups.map { ($0.id, $0.primary.review.fetchedAt) })
+                for index in next.indices {
+                    let directory = next[index].commonDirectory
+                    if next[index].fetchError == nil { next[index].fetchError = warnings[directory] }
+                    next[index].review.fetchedAt = dates[directory.path] ?? nil
                 }
             }
             repositories = next
+            macReports.refresh(groups: repositoryGroups)
             if let selectedRepositoryID, !next.contains(where: { $0.id == selectedRepositoryID }) {
                 self.selectedRepositoryID = nil
             }
             if next.isEmpty {
                 statusText = "No Git repositories found"
             } else if attentionCount == 0 {
-                statusText = "All \(repositoryGroups.count) repositories are up to date"
+                statusText = next.allSatisfy { $0.review.fetchedAt != nil } && fetchRemotes
+                    ? "All \(repositoryGroups.count) repositories are up to date"
+                    : "No local findings in \(repositoryGroups.count) repositories"
             } else {
                 statusText = "\(attentionCount) of \(repositoryGroups.count) repositories need attention"
             }
@@ -1136,7 +1161,7 @@ struct ContentView: View {
                 .disabled(store.isRefreshing || store.roots.isEmpty || store.isRemovingWorktree)
             }
         }
-        .searchable(text: $store.query, placement: .sidebar, prompt: "Filter repositories")
+        .searchable(text: $store.query, placement: .sidebar, prompt: "Search repos, branches and latest commits")
         .confirmationDialog(
             "Clean Up \(store.goneUpstreamBranchCount) Gone Branch\(store.goneUpstreamBranchCount == 1 ? "" : "es")?",
             isPresented: $isCleanupConfirmationPresented,
@@ -1191,42 +1216,23 @@ struct RepositoryListHeader: View {
     @EnvironmentObject private var store: RepositoryStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        Button { store.select(nil); store.overviewFilter = nil } label: {
             HStack(spacing: 10) {
-                Image(systemName: "arrow.triangle.branch")
-                    .foregroundStyle(store.attentionCount > 0 ? .orange : .green)
-                Text(store.roots.isEmpty ? "No folders watched" : "\(store.roots.count) folder\(store.roots.count == 1 ? "" : "s") watched")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                Image(systemName: "square.grid.2x2.fill").foregroundStyle(Color.accentColor)
+                Text("Overview").font(.headline)
                 Spacer()
                 if store.isRefreshing { ProgressView().controlSize(.small) }
-            }
-
-            if !store.repositories.isEmpty {
-                HStack(spacing: 14) {
-                    Metric(label: "Attention", value: store.attentionCount, color: .orange)
-                    Metric(label: "Uncommitted", value: store.uncommittedCount, color: .orange)
-                    Metric(label: "Unpushed", value: store.unpushedCount, color: .blue)
-                    Metric(label: "Clean", value: store.cleanCount, color: .green)
+                if !store.repositories.isEmpty {
+                    Text("\(store.attentionCount) of \(store.repositoryGroups.count) to review")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .padding(10)
+            .background(store.selectedRepository == nil ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(.bar)
-    }
-}
-
-struct Metric: View {
-    let label: String
-    let value: Int
-    let color: Color
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Text(String(value)).font(.caption.weight(.bold)).foregroundStyle(color)
-            Text(label).font(.caption2).foregroundStyle(.secondary)
-        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10).padding(.vertical, 6)
     }
 }
 
@@ -1262,9 +1268,9 @@ struct RepositoryList: View {
                     ProgressView("Scanning folders...")
                 } else if store.scope == .attention && store.attentionCount == 0 && !store.repositories.isEmpty {
                     ContentUnavailableView(
-                        "Everything Is Accounted For",
-                        systemImage: "checkmark.seal",
-                        description: Text("No uncommitted files, unpublished branches, or branches behind their remote were found.")
+                        "No Findings",
+                        systemImage: "checkmark.circle",
+                        description: Text("Choose All to browse the scanned repositories.")
                     )
                 } else {
                     ContentUnavailableView(
@@ -1293,7 +1299,8 @@ struct RepositoryRow: View {
                         .foregroundStyle(statusColor)
                         .lineLimit(1)
                 }
-                Text(repository.path.path)
+                Text(repository.findings.first?.reason ?? repository.path.path)
+                    .help(repository.path.path)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1307,8 +1314,8 @@ struct RepositoryRow: View {
                     if repository.workingTreeChangeCount > 0 {
                         Label("\(repository.workingTreeChangeCount) file\(repository.workingTreeChangeCount == 1 ? "" : "s")", systemImage: "doc.badge.ellipsis")
                     }
-                    if !repository.unpublishedBranches.isEmpty {
-                        Label(pushSummary, systemImage: "arrow.up.circle")
+                    if repository.findings.count > 1 {
+                        Text("\(repository.findings.count) findings")
                     }
                 }
                 .font(.caption2)
@@ -1319,15 +1326,8 @@ struct RepositoryRow: View {
         .padding(.vertical, 5)
     }
 
-    private var pushSummary: String {
-        let commits = repository.unpublishedCommitCount
-        let local = repository.unpublishedBranches.count
-        if commits > 0 { return "\(commits) ahead" }
-        return "\(local) local branch\(local == 1 ? "" : "es")"
-    }
-
     private var statusColor: Color {
-        repository.isClean ? .green : (repository.riskRank >= 5 ? .red : .orange)
+        repository.isClean ? .secondary : (repository.riskRank >= 6 ? .red : (repository.riskRank <= 1 ? .indigo : .orange))
     }
 }
 
@@ -1340,12 +1340,6 @@ struct RepositoryDetail: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         DetailHeader(repository: repository)
-                        if let group = store.selectedGroup, group.worktrees.count > 1 || group.primary.path != group.path {
-                            WorktreeSection(group: group)
-                        }
-                        if repository.canAccessCheckout {
-                            RepositorySummary(repository: repository)
-                        }
                         if let error = repository.worktreeDiscoveryError {
                             WarningStrip(title: "Worktree coverage incomplete", detail: error)
                         }
@@ -1355,20 +1349,22 @@ struct RepositoryDetail: View {
                         if let statusError = repository.statusError {
                             WarningStrip(title: repository.isUnavailable ? "Worktree unavailable" : "Git status failed", detail: statusError)
                         }
+                        if let group = store.selectedGroup {
+                            MacReportsSummary(reports: store.macReports, project: group.name)
+                            RepositoryReviewSection(group: group)
+                            if !group.linked.isEmpty { WorktreeSection(group: group) }
+                        }
                         if repository.canAccessCheckout {
+                            RepositorySummary(repository: repository)
                             ChangeSection(repository: repository)
-                            BranchSection(repository: repository)
+                            if !repository.unpublishedBranches.isEmpty { BranchSection(repository: repository) }
                         }
                     }
                     .padding(26)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                ContentUnavailableView(
-                    "Select a Repository",
-                    systemImage: "arrow.triangle.branch",
-                    description: Text("Choose a repository to inspect its working tree and unpublished branches.")
-                )
+                WorkspaceOverview()
             }
         }
     }
@@ -1449,6 +1445,7 @@ struct DetailHeader: View {
             HStack(spacing: 12) {
                 StatusDot(repository: repository, size: 12)
                 Text(store.selectedGroup?.name ?? repository.name).font(.title2.weight(.semibold)).lineLimit(1)
+                Text(repository.branchLabel).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 StatusPill(text: repository.checkoutStatusLabel, good: !repository.checkoutNeedsAttention)
                     .help("Status of the selected checkout")
                 Spacer()
@@ -1681,69 +1678,57 @@ struct BranchSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Branches Needing Attention").font(.headline)
-            if repository.unpublishedBranches.isEmpty {
-                if repository.behind > 0 {
-                    EmptyLine(
-                        symbol: "arrow.down.circle",
-                        text: "Current branch is \(repository.behind) commit\(repository.behind == 1 ? "" : "s") behind \(repository.upstream ?? "upstream")",
-                        color: .orange
-                    )
-                } else {
-                    EmptyLine(symbol: "checkmark.circle", text: "All local branches are published", color: .green)
-                }
-            } else {
-                ForEach(repository.unpublishedBranches, id: \.name) { branch in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 9) {
-                            Image(systemName: branch.upstream == nil ? "point.3.connected.trianglepath.dotted" : "arrow.up.circle.fill")
-                                .foregroundStyle(.blue)
-                                .frame(width: 18)
-                            Text(branch.name).font(.callout.weight(.medium))
-                            Text(branch.upstreamGone ? "Upstream gone" : (branch.upstream ?? "No upstream"))
-                                .font(.callout)
-                                .foregroundStyle(branch.upstreamGone ? .orange : .secondary)
-                            Spacer()
-                            if branch.ahead > 0 { Text("\(branch.ahead) ahead").font(.caption.weight(.semibold)).foregroundStyle(.blue) }
-                            if branch.behind > 0 { Text("\(branch.behind) behind").font(.caption).foregroundStyle(.secondary) }
-                            if store.isBranchActionInProgress(repository: repository, branch: branch) {
-                                ProgressView().controlSize(.small).frame(width: 62)
-                            } else {
-                                if branch.canPublish || branch.canPush {
-                                    Button {
-                                        store.pushBranch(repository: repository, branch: branch)
-                                    } label: {
-                                        Label(branch.canPublish ? "Publish" : "Push", systemImage: "arrow.up")
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .buttonBorderShape(.capsule)
-                                    .controlSize(.small)
-                                    .tint(.blue)
-                                    .disabled(store.isRefreshing || store.isCleaningBranches || store.isRemovingWorktree)
-                                    .help(branch.canPublish
-                                        ? "Publish \(branch.name) to origin and configure its upstream"
-                                        : "Push \(branch.name) to its configured upstream")
+            Text("Branch actions").font(.headline)
+            ForEach(repository.unpublishedBranches, id: \.name) { branch in
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 9) {
+                        Image(systemName: branch.upstream == nil ? "point.3.connected.trianglepath.dotted" : "arrow.up.circle.fill")
+                            .foregroundStyle(.blue)
+                            .frame(width: 18)
+                        Text(branch.name).font(.callout.weight(.medium))
+                        Text(branch.upstreamGone ? "Upstream gone" : (branch.upstream ?? "No upstream"))
+                            .font(.callout)
+                            .foregroundStyle(branch.upstreamGone ? .orange : .secondary)
+                        Spacer()
+                        if branch.ahead > 0 { Text("\(branch.ahead) ahead").font(.caption.weight(.semibold)).foregroundStyle(.blue) }
+                        if branch.behind > 0 { Text("\(branch.behind) behind").font(.caption).foregroundStyle(.secondary) }
+                        if store.isBranchActionInProgress(repository: repository, branch: branch) {
+                            ProgressView().controlSize(.small).frame(width: 62)
+                        } else {
+                            if branch.canPublish || branch.canPush {
+                                Button {
+                                    store.pushBranch(repository: repository, branch: branch)
+                                } label: {
+                                    Label(branch.canPublish ? "Publish" : "Push", systemImage: "arrow.up")
                                 }
-                                if branch.canCleanUpSafely {
-                                    Button(role: .destructive) {
-                                        branchToDelete = branch
-                                    } label: {
-                                        Label("Delete", systemImage: "trash")
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .buttonBorderShape(.capsule)
-                                    .controlSize(.small)
-                                    .tint(.orange)
-                                    .disabled(store.isRefreshing || store.isCleaningBranches || store.isRemovingWorktree)
-                                    .help("Delete this local branch after confirmation, including unmerged commits")
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.small)
+                                .tint(.blue)
+                                .disabled(store.isRefreshing || store.isCleaningBranches || store.isRemovingWorktree)
+                                .help(branch.canPublish
+                                    ? "Publish \(branch.name) to origin and configure its upstream"
+                                    : "Push \(branch.name) to its configured upstream")
+                            }
+                            if branch.canCleanUpSafely {
+                                Button(role: .destructive) {
+                                    branchToDelete = branch
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
                                 }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.small)
+                                .tint(.orange)
+                                .disabled(store.isRefreshing || store.isCleaningBranches || store.isRemovingWorktree)
+                                .help("Delete this local branch after confirmation, including unmerged commits")
                             }
                         }
-                        BranchActivitySummary(branch: branch)
-                            .padding(.leading, 27)
                     }
-                    .padding(.vertical, 2)
+                    BranchActivitySummary(branch: branch)
+                        .padding(.leading, 27)
                 }
+                .padding(.vertical, 2)
             }
         }
         .confirmationDialog("Delete local branch?", isPresented: Binding(
@@ -1914,23 +1899,39 @@ struct StatusBar: View {
 
 struct MenuBarContent: View {
     @EnvironmentObject private var store: RepositoryStore
+    @Environment(\.openWindow) private var openWindow
+
+    private func showWindow() {
+        if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "workspace")
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     var body: some View {
         if store.roots.isEmpty {
             Button("Add Folders...") {
-                NSApp.activate(ignoringOtherApps: true)
+                showWindow()
                 store.addRoots()
             }
         } else {
+            Button("Workspace Overview") {
+                store.select(nil)
+                store.overviewFilter = nil
+                showWindow()
+            }
             Button("Refresh Now") { store.refresh() }
             Toggle("Fetch Remotes", isOn: $store.fetchRemotes)
             Divider()
             if store.attentionCount == 0 {
-                Text(store.repositories.isEmpty ? "No repositories scanned" : "All repositories up to date")
+                Text(store.repositories.isEmpty ? "No repositories scanned" : "No findings in scanned repos")
             } else {
-                ForEach(store.repositoryGroups.filter(\.needsAttention).sorted { $0.name < $1.name }.prefix(15)) { repository in
+                ForEach(store.repositoryGroups.filter(\.needsAttention).sorted { $0.riskRank > $1.riskRank }.prefix(15)) { repository in
                     Button("\(repository.name) — \(repository.statusLabel)") {
                         store.selectGroup(repository.id)
-                        NSApp.activate(ignoringOtherApps: true)
+                        showWindow()
                     }
                 }
             }
@@ -1950,7 +1951,7 @@ struct GitReviewApp: App {
     @StateObject private var store = RepositoryStore()
 
     var body: some Scene {
-        WindowGroup("Git Review") {
+        WindowGroup("Git Review", id: "workspace") {
             ContentView().environmentObject(store)
         }
 

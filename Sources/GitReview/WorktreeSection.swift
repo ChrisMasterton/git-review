@@ -52,6 +52,9 @@ struct WorktreeSection: View {
                                             .help(checkout.worktree.lockReason ?? "")
                                     }
                                 }
+                                if let relation = checkout.integrationLabel {
+                                    Text(relation).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                }
                                 Text(checkout.path.path)
                                     .font(.caption).foregroundStyle(.secondary)
                                     .multilineTextAlignment(.leading)

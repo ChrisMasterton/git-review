@@ -40,6 +40,7 @@ struct RepositorySnapshot: Identifiable, Equatable, Sendable {
     let lastCommitSubject: String?
     var fetchError: String?
     let statusError: String?
+    var review = RepositoryReview()
 
     var hasMissingDirectory: Bool { CheckoutFolder.isMissing(path) }
     var id: String { path.path }
@@ -60,44 +61,26 @@ struct RepositorySnapshot: Identifiable, Equatable, Sendable {
     var unpublishedCommitCount: Int { branches.reduce(0) { $0 + $1.ahead } }
     var localOnlyBranchCount: Int { branches.filter { $0.upstream == nil }.count }
     var currentBranchTracking: BranchTrackingStatus? { branches.first { $0.name == branch } }
-    var currentBranchNeedsPush: Bool { currentBranchTracking?.needsPush == true || ahead > 0 }
+    var currentBranchNeedsPush: Bool { currentBranchTracking?.canPublish == true || currentBranchTracking?.canPush == true || ahead > 0 }
     var canAccessCheckout: Bool { !isUnavailable && statusError == nil }
     var checkoutNeedsAttention: Bool {
         !canAccessCheckout || !changes.isEmpty || currentBranchNeedsPush || behind > 0
+            || currentBranchTracking?.upstreamGone == true || hasDetachedWork
+    }
+    var hasDetachedWork: Bool {
+        worktree.isDetached && worktree.head.map { review.unanchored.contains($0) } == true
     }
     var checkoutStatusLabel: String {
         if isUnavailable { return "Unavailable" }
         if statusError != nil { return "Git error" }
         if conflictCount > 0 { return "Conflicts" }
         if !changes.isEmpty { return "Uncommitted" }
+        if hasDetachedWork { return "Detached commit" }
+        if currentBranchTracking?.upstreamGone == true { return "Upstream gone" }
+        if ahead > 0 && behind > 0 { return "Diverged" }
         if currentBranchNeedsPush { return "Needs push" }
         if behind > 0 { return "Behind remote" }
-        return "Up to date"
-    }
-    var needsAttention: Bool {
-        isUnavailable || worktreeDiscoveryError != nil || statusError != nil || fetchError != nil || !changes.isEmpty || !unpublishedBranches.isEmpty || behind > 0
-    }
-    var isClean: Bool { !needsAttention }
-    var riskRank: Int {
-        if isUnavailable || worktreeDiscoveryError != nil || statusError != nil { return 6 }
-        if conflictCount > 0 { return 5 }
-        if !changes.isEmpty && !unpublishedBranches.isEmpty { return 4 }
-        if !changes.isEmpty { return 3 }
-        if !unpublishedBranches.isEmpty { return 2 }
-        if behind > 0 || fetchError != nil { return 1 }
-        return 0
-    }
-    var statusLabel: String {
-        if isUnavailable { return "Unavailable worktree" }
-        if worktreeDiscoveryError != nil { return "Worktree discovery failed" }
-        if statusError != nil { return "Git error" }
-        if conflictCount > 0 { return "Conflicts" }
-        if !changes.isEmpty && !unpublishedBranches.isEmpty { return "Local work + push" }
-        if !changes.isEmpty { return "Uncommitted" }
-        if !unpublishedBranches.isEmpty { return "Needs push" }
-        if behind > 0 { return "Behind remote" }
-        if fetchError != nil { return "Fetch failed" }
-        return "Up to date"
+        return "Clean checkout"
     }
 }
 
@@ -106,6 +89,13 @@ struct RepositorySnapshot: Identifiable, Equatable, Sendable {
 struct RepositoryGroup: Identifiable, Sendable {
     let id: String
     let worktrees: [RepositorySnapshot]
+    let findings: [ReviewFinding]
+
+    init(id: String, worktrees: [RepositorySnapshot]) {
+        self.id = id
+        self.worktrees = worktrees
+        findings = ReviewFinding.findings(for: worktrees)
+    }
 
     static func grouping(_ snapshots: [RepositorySnapshot]) -> [RepositoryGroup] {
         Dictionary(grouping: snapshots, by: { $0.commonDirectory.path }).map { id, values in
@@ -127,22 +117,22 @@ struct RepositoryGroup: Identifiable, Sendable {
         worktrees.first { $0.canAccessCheckout && $0.checkoutNeedsAttention }
             ?? worktrees.first(where: \.canAccessCheckout) ?? primary
     }
-    var needsAttention: Bool { worktrees.contains(where: \.needsAttention) }
+    var needsAttention: Bool { !findings.isEmpty }
     var isClean: Bool { !needsAttention }
     var workingTreeChangeCount: Int { worktrees.reduce(0) { $0 + $1.workingTreeChangeCount } }
     var unavailableCount: Int { worktrees.filter(\.isUnavailable).count }
     var unpublishedBranches: [BranchTrackingStatus] { primary.unpublishedBranches }
     var unpublishedCommitCount: Int { primary.unpublishedCommitCount }
-    var riskRank: Int { worktrees.map(\.riskRank).max() ?? 0 }
-    var statusLabel: String {
-        if unavailableCount > 0 { return "Unavailable worktree" }
-        return worktrees.max(by: { $0.riskRank < $1.riskRank })?.statusLabel ?? primary.statusLabel
-    }
+    var riskRank: Int { findings.first?.priority ?? 0 }
+    var statusLabel: String { findings.first?.title ?? "No findings" }
+    var linked: [RepositorySnapshot] { worktrees.filter { $0.path != path } }
 
     func matches(_ query: String) -> Bool {
-        name.localizedCaseInsensitiveContains(query) || worktrees.contains { checkout in
-            [checkout.path.path, checkout.branch, checkout.upstream ?? ""]
-                .contains { $0.localizedCaseInsensitiveContains(query) }
-        }
+        name.localizedCaseInsensitiveContains(query) || findings.contains { $0.matches(query) }
+            || primary.review.refs.contains { $0.name.localizedCaseInsensitiveContains(query) || $0.subject.localizedCaseInsensitiveContains(query) }
+            || worktrees.contains { checkout in
+                [checkout.path.path, checkout.branch, checkout.upstream ?? "", checkout.lastCommitSubject ?? ""]
+                    .contains { $0.localizedCaseInsensitiveContains(query) }
+            }
     }
 }

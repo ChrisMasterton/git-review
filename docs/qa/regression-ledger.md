@@ -85,3 +85,18 @@ Verified native journeys:
 Regression protection: the existing real-hook retry test now also checks alert ownership, refusal of dismissal by the inactive window presenter, and retention of the draft when the sheet alert is dismissed. The conflict-rejection test checks window ownership when no draft exists. Native replay verifies the SwiftUI attachment itself; these store assertions alone do not prove alert visibility.
 
 Verification after the repair: all 69 Swift Testing tests and 3 XCTest tests passed with `swift test --jobs 4`, `scripts/build-app.sh` produced the app used for the successful native replay, and `git diff --check` passed. The temporary test app was closed and its isolated preference domain removed. The local run manifest and Git readback receipts are discoverable through `.build/ui-qa-current.json`; they are disposable evidence rather than repository fixtures.
+
+# Workspace overview and Mac reports
+
+2026-12-11. Two disposable clones shared a local bare remote. After fetching, the original app reported zero repositories needing attention while one inactive branch was behind, a second branch existed only on the remote, a linked checkout held a detached commit and a stash held local files. Both branch searches returned zero results. The overview now shows all four findings without switching branches.
+
+| UI region | Client state | Command or operation | Data contract | Service | Source |
+| --- | --- | --- | --- | --- | --- |
+| Overview, sidebar and menu | RepositoryStore.repositoryGroups | fetch, for-each-ref, branch --merged, stash list | RepositoryReview, ReviewFinding | RepositoryScanner | Local refs, fetched remote refs, stash reflog and comparison preference |
+| Linked worktrees | RepositoryGroup.linked | worktree list, status, branch --contains, merge-base | RepositorySnapshot | RepositoryScanner, CheckoutFolder | Git registrations, checkout identity, files and history |
+| Inspect and Swap Sides | HistorySheet | log, diff, show, stash show | ReviewRef, ReviewHistory | ReviewHistory.read | Captured object IDs in the verified checkout |
+| Other Macs | MacReports.peers | Atomic JSON write and directory read | MacReport | MacReports.refresh | Timestamped status from each opted-in installation |
+
+Guards in `Tests/GitReviewTests/RepositoryScannerTests.swift` cover pinned history when a ref moves, remote-only and dormant branch search, diverged history, a missing comparison target, comparison preference persistence, clean versus dirty linked checkouts and report exchange through an isolated local folder. The report test checks that file names, paths, commit subjects and remote locations stay out of the JSON.
+
+Native checks used temporary bundle identifiers and isolated preferences. Verified the overview at compact and wide sizes, scrolling, search, worktree selection, branch browsing, inspecting both sides, changing the comparison branch and opting in and out of Mac reports. Two physical Macs and cloud sync were outside this test.

@@ -1,8 +1,26 @@
 # Git Review
 
-Git Review is a native macOS utility for keeping track of unfinished Git work across many local repositories. Point it at one or more workspace folders and it recursively finds Git repositories, fetches their remotes, and highlights anything that still needs to be committed or pushed.
+Git Review is a native macOS utility for keeping track of unfinished Git work across many local repositories. Choose your workspace folders to see local changes, incoming commits, branches worth reviewing, stashes and linked worktrees across your projects.
 
 It follows the same lightweight SwiftUI approach as Container Review: no third-party dependencies, a focused list/detail workspace, a menu-bar companion, and a local `.app` build.
+
+## Where you left off
+
+Open **Overview** in the sidebar or menu bar. The summary shows up to five findings per section. Select a section to see all its entries. Search matches project names, paths, branch names and latest commit subjects. Select a project and choose **Browse all branches** to see even branches with no findings.
+
+- **Incoming** shows local branches that fell behind or diverged from an upstream, even when you have something else checked out. **Inspect** compares the two tips. **Swap Sides** shows what the other side has.
+- **On this Mac** shows changed files, unpublished work, missing upstreams, stashes and detached commits that no local or fetched branch contains.
+- **Merge review** shows published branch tips outside the comparison branch, including fetched branches with no local checkout. A tracked branch needing a push or update appears in the corresponding section first. **Inspect** reads up to 20 recent commits and a file summary without switching branches. Git history alone cannot tell whether work is finished. Squash merges, rebases and cherry-picks can leave the original commit outside the comparison branch.
+- **Worktrees** lists linked checkouts across all projects. **Open** selects that exact checkout. **Review for cleanup** highlights clean, unlocked checkouts whose commits are in the comparison history. Check ignored files and whether the checkout is still in use before removing it.
+- **Incomplete checks** flags fetch, checkout and history problems. When fetching is off, remote results use saved information.
+
+Choose **Compare with** in each repository to set its integration branch, for example `origin/release`. This setting stays on this Mac and applies to all linked checkouts. Automatic selection prefers the remote default, then tries `origin/main`, `origin/master`, `main` and `master`. If a chosen branch disappears, the app asks you to choose again.
+
+## Switching Macs
+
+Fetching only reveals work that reached a remote. To see local work left on another Mac, open **Overview → Other Macs** on both machines and select the same private synced folder outside your repositories, such as a folder in iCloud Drive. Refresh before leaving one Mac and after arriving at the other. Check the report time, especially if either Mac was asleep, offline or running with Git Review closed. A repository detail shows a hint when the same project folder name appears in another Mac’s report. Different repositories can have the same name.
+
+Sharing is off by default. After each completed scan, each participating Mac writes one JSON report containing a random device ID, the Mac name, time, repository count and project names, branch names and statuses for outstanding local work or incomplete checks. Anyone with access to the folder can read it. Reports omit source files, filenames, full paths, commit subjects and remote addresses. Your folder provider handles synchronization. Reports are informational and cannot be used to modify another checkout. **Stop Sharing** stops future updates on this Mac and leaves the last report in the folder.
 
 ## What it checks
 
@@ -12,12 +30,12 @@ It follows the same lightweight SwiftUI approach as Container Review: no third-p
 - Commits ahead of the configured upstream on every local branch, not only the checked-out branch.
 - Local branches without an upstream, unless their tip is already present on a remote branch.
 - Branch activity context: reliable last-commit age, local reflog-derived last-used age, and an approximate creation age when the original branch-creation reflog entry still exists.
-- Commits behind the current branch's upstream. Repositories whose current branch is behind count as needing attention with a "Behind remote" label.
+- Incoming and diverged histories on every local branch with a configured upstream.
 - Remote fetch failures, kept in Attention without hiding the local status result.
-- One-click cleanup for unpublished local branches and branches whose upstream is gone. Cleanup uses Git's safe delete and skips checked-out or unmerged branches rather than force-deleting work.
+- **Clean Gone Branches** uses Git’s safe delete for branches whose upstream disappeared. The individual **Delete** action can discard unmerged commits after confirmation.
 - A commit flow with manual writing or AI generation from compact change summaries, then staging and committing all changes after confirmation.
 - Separate Commit and Push actions, plus a fast-forward-only Pull action for clean working trees.
-- Inline branch actions: publish a local-only branch to `origin`, safely clean up an unpublished or stale branch, or push any tracked branch that is ahead without checking it out first.
+- Inline actions to publish a local-only branch to `origin`, delete an unpublished or stale branch, or push a tracked branch that is ahead without checking it out first.
 
 Remote fetching is enabled by default so the result reflects work pushed from other computers. Git prompts are disabled during automated refreshes; repositories that need interactive credentials show a fetch warning instead of blocking the scan. Automatic refresh runs every five minutes while the app is open.
 
@@ -37,7 +55,7 @@ The Commit button offers **Write Manually** (no API key or network request) and 
 
 Full tracked diffs are read and fingerprinted locally as raw bytes, independently of the smaller AI summary. Before staging anything, both manual and AI flows verify that the working change set still matches the draft, protecting against another agent changing the repository during review. Commit confirmation also checks file contents across staging, including edits that Git picks up while staging; a detected change aborts the commit and leaves the staged files available for review. Unresolved conflicts must be resolved and staged before using Commit. If a hook rejects the commit, the draft remains available for retry after resolving the failure; files edited by a hook or another process still require a new draft. Commit and Discard also recheck the selected branch, so switching branches outside Git Review requires a refresh before acting. Run `scripts/check-commit-flows.sh` for local commit-flow smoke coverage without Swift Testing or OpenRouter credentials.
 
-Push publishes existing commits from the current branch without staging or committing working-tree changes. It uses the existing branch remote when configured and creates an `origin` upstream for a new local branch. A local-only branch listed under Branches Needing Attention can also be published directly without checking it out. Pull is available only for clean working trees and runs with `--ff-only`, so it never creates an implicit merge commit.
+Push publishes existing commits from the current branch without staging or committing working-tree changes. It uses the existing branch remote when configured and creates an `origin` upstream for a new local branch. A local-only branch listed under Branch actions can also be published directly without checking it out. Pull is available only for clean working trees and runs with `--ff-only`, so it never creates an implicit merge commit.
 
 Large generated dependency folders such as `node_modules`, `.build`, and `DerivedData` are skipped during discovery without inspection. Generically named folders such as `bin`, `dist`, `obj`, `vendor`, `Build`, `Library`, or `Temp` are skipped only when neither the folder itself nor its direct children contain a repository, so real projects that happen to use those names are still found. Nested repositories elsewhere are always discovered.
 

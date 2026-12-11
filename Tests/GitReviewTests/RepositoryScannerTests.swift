@@ -466,3 +466,194 @@ func refusesWorktreeThatChangesAfterReview(_ change: String) async throws {
     #expect(store.selectedRepository?.path.path == fixture.main.path)
     #expect(!FileManager.default.fileExists(atPath: target.path))
 }
+
+@Test @MainActor func overviewFindsWorkAcrossTwoClonesWithoutSwitchingBranches() async throws {
+    let fixture = try GitFixture()
+    let laptop = fixture.directory.appendingPathComponent("laptop")
+    let scratch = fixture.directory.appendingPathComponent("scratch")
+    let mini = fixture.main
+    let search = "feature/checkout"
+    try fixture.git(["clone", "-b", "main", fixture.remote.path, laptop.path])
+    for repo in [laptop, mini] {
+        try fixture.git(["-C", repo.path, "config", "user.name", "Test"])
+        try fixture.git(["-C", repo.path, "config", "user.email", "test@example.invalid"])
+        try fixture.git(["-C", repo.path, "config", "commit.gpgsign", "false"])
+    }
+    func commit(_ repo: URL, _ file: String, _ message: String) throws {
+        try message.write(to: repo.appendingPathComponent(file), atomically: true, encoding: .utf8)
+        try fixture.git(["-C", repo.path, "add", file])
+        try fixture.git(["-C", repo.path, "commit", "-m", message])
+    }
+    try fixture.git(["-C", mini.path, "switch", "-c", search])
+    try commit(mini, "billing.txt", "Collect a billing address")
+    try fixture.git(["-C", mini.path, "push", "-u", "origin", search])
+    try fixture.git(["-C", laptop.path, "fetch"])
+    try fixture.git(["-C", laptop.path, "branch", "--track", search, "origin/" + search])
+    try commit(mini, "postal.txt", "Validate postal codes")
+    try fixture.git(["-C", mini.path, "push"])
+    try fixture.git(["-C", mini.path, "switch", "-c", "feature/receipt", "main"])
+    try commit(mini, "receipt.txt", "Email itemized receipts")
+    try fixture.git(["-C", mini.path, "push", "-u", "origin", "feature/receipt"])
+    try fixture.git(["-C", laptop.path, "worktree", "add", "--detach", scratch.path])
+    try commit(scratch, "draft.txt", "Save a draft invoice")
+    try fixture.dirty(laptop)
+    try fixture.git(["-C", laptop.path, "stash", "push", "-u", "-m", "Invoice layout"])
+
+    let store = RepositoryStore()
+    store.repositories = await RepositoryScanner.scan(roots: [laptop], fetchRemotes: true)
+    let group = try #require(store.visibleRepositories.first)
+    #expect(store.attentionCount == 1 && store.cleanCount == 0)
+    #expect(group.primary.review.base?.name == "origin/main")
+    #expect(group.primary.review.fetchedAt != nil)
+    #expect(group.findings.count == 4)
+    #expect(group.branchInventory(matching: "billing").first?.tip?.name == search)
+    #expect(group.branchInventory(matching: "postal").first?.tip?.name == "origin/" + search)
+    #expect(group.branchInventory(matching: "Initial").count == 2)
+    #expect(group.preferredCheckout.path.path == scratch.path)
+    #expect(group.findings.contains { $0.title == "Detached commit" && $0.checkoutID == scratch.path })
+    for query in [search, "feature/receipt", "postal codes", "invoice"] {
+        store.query = query
+        #expect(store.visibleRepositories.map(\.id) == [group.id])
+    }
+    let incoming = try #require(group.findings.first { $0.kind == .incoming })
+    #expect(incoming.checkoutID == nil)
+    let tip = try #require(incoming.tip)
+    let base = try #require(incoming.compareTo)
+    // The remote ref advances again before Inspect. Read the reviewed pair.
+    try fixture.git(["-C", mini.path, "switch", search])
+    try commit(mini, "newer.txt", "Later change")
+    try fixture.git(["-C", mini.path, "push"])
+    try fixture.git(["-C", laptop.path, "fetch"])
+    let history = try ReviewHistory.read(in: group.primary, tip: tip, base: base)
+    #expect(history.commits.contains("Validate postal codes"))
+    #expect(!history.commits.contains("Later change"))
+    #expect(history.files.contains("postal.txt") && !history.files.contains("billing.txt"))
+    let stash = try #require(group.primary.review.stashes.first)
+    let saved = try ReviewHistory.read(in: group.primary, tip: stash, base: nil)
+    #expect(saved.files.contains("unfinished.txt"))
+    let remote = try #require(group.findings.first { $0.kind == .branches })
+    #expect(remote.tip?.name == "origin/feature/receipt")
+    #expect(try fixture.git(["-C", laptop.path, "branch", "--show-current"]) == "main")
+    #expect(try fixture.git(["-C", laptop.path, "status", "--porcelain"]).isEmpty)
+}
+
+@Test @MainActor func pushedWorkStaysVisibleUntilIncludedInTheChosenBase() async throws {
+    let fixture = try GitFixture()
+    let linked = try fixture.addWorktree("topic", branch: "feature/weekly")
+    try fixture.git(["-C", linked.path, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Weekly plan"])
+    try fixture.git(["-C", linked.path, "push", "-u", "origin", "feature/weekly"])
+    try fixture.git(["-C", linked.path, "push", "origin", "HEAD:refs/heads/release"])
+    let suite = "overview-\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set([fixture.watched.path], forKey: "repositoryRoots")
+    let store = RepositoryStore(defaults: defaults)
+    store.refresh()
+    func settle(_ store: RepositoryStore) async throws {
+        for _ in 0..<500 where store.isRefreshing { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!store.isRefreshing)
+    }
+    try await settle(store)
+    let group = try #require(store.visibleRepositories.first)
+    #expect(group.findings.filter { $0.kind == .branches }.count == 2)
+    #expect(group.findings.contains { $0.tip?.name == "feature/weekly" && $0.checkoutID == linked.path })
+    #expect(!group.findings.contains { $0.tip?.name == "origin/feature/weekly" })
+    #expect(group.unpublishedBranches.isEmpty)
+    #expect(group.linked.first?.integrationLabel == "Commit outside origin/main")
+    #expect(group.linked.first?.worktreeFinding.title != "Review for cleanup")
+    store.setComparisonBranch("refs/remotes/origin/release", for: group)
+    try await settle(store)
+    #expect(store.attentionCount == 0)
+    #expect(store.repositoryGroups.first?.linked.first?.integrationLabel == "Commit in origin/release")
+    #expect(store.repositoryGroups.first?.primary.review.fetchedAt == group.primary.review.fetchedAt)
+    let relaunched = RepositoryStore(defaults: defaults)
+    relaunched.refresh()
+    try await settle(relaunched)
+    #expect(relaunched.repositoryGroups.first?.primary.review.base?.name == "origin/release")
+    try fixture.git(["-C", linked.path, "push", "origin", "--delete", "release"])
+    relaunched.refresh()
+    try await settle(relaunched)
+    #expect(relaunched.visibleRepositories.first?.primary.review.base == nil)
+    #expect(relaunched.visibleRepositories.first?.findings.contains { $0.kind == .checks } == true)
+    relaunched.setComparisonBranch(nil, for: group)
+    try await settle(relaunched)
+    #expect(relaunched.visibleRepositories.first?.findings.count == 1)
+    try fixture.git(["-C", fixture.main.path, "merge", "--ff-only", "feature/weekly"])
+    try fixture.git(["-C", fixture.main.path, "push"])
+    relaunched.refresh()
+    try await settle(relaunched)
+    #expect(relaunched.attentionCount == 0)
+    #expect(relaunched.repositoryGroups.first?.linked.count == 1)
+    #expect(relaunched.repositoryGroups.first?.linked.first?.worktreeFinding.title == "Review for cleanup")
+    try fixture.dirty(linked)
+    relaunched.refresh()
+    try await settle(relaunched)
+    #expect(relaunched.repositoryGroups.first?.linked.first?.worktreeFinding.title == "Uncommitted")
+}
+
+@Test func divergentInactiveBranchShowsBothSidesAndComparisonErrorsStayVisible() async throws {
+    let fixture = try GitFixture()
+    let repo = fixture.main
+    try fixture.git(["-C", repo.path, "switch", "-c", "topic"])
+    try fixture.git(["-C", repo.path, "push", "-u", "origin", "topic"])
+    try fixture.git(["-C", repo.path, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Laptop"])
+    try fixture.git(["-C", repo.path, "switch", "main"])
+    try fixture.git(["-C", repo.path, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Mini"])
+    try fixture.git(["-C", repo.path, "push", "origin", "HEAD:topic"])
+    let snapshots = await RepositoryScanner.scan(roots: [repo], fetchRemotes: false)
+    let group = try #require(RepositoryGroup.grouping(snapshots).first)
+    #expect(group.statusLabel == "Diverged")
+    let first = try #require(group.findings.first)
+    #expect(first.reason.contains("1 ahead, 1 behind"))
+    #expect(first.tip?.subject == "Mini" && first.compareTo?.subject == "Laptop")
+    #expect(group.primary.review.fetchedAt == nil)
+    let failing = GitCommandRunner { arguments, timeout in
+        if arguments.contains("--merged") { return CommandResult(output: "", error: "Unavailable", exitCode: 1) }
+        return GitCommand.run(arguments, timeout: timeout)
+    }
+    let partial = await RepositoryScanner.scan(roots: [repo], fetchRemotes: false, command: failing)
+    #expect(partial.first?.review.included == nil)
+    #expect(RepositoryGroup.grouping(partial).first?.findings.contains { $0.kind == .checks } == true)
+}
+
+@Test @MainActor func reportsExchangeLocalStatusWithoutFileNamesOrCommitMessages() async throws {
+    let fixture = try GitFixture()
+    let linked = try fixture.addWorktree("private-checkout", branch: "feature/weekly")
+    try fixture.git(["-C", linked.path, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Sensitive subject"])
+    try fixture.dirty(linked)
+    let groups = RepositoryGroup.grouping(await RepositoryScanner.scan(roots: [fixture.watched], fetchRemotes: false))
+    let folder = fixture.directory.appendingPathComponent("shared")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let mini = MacReport(id: UUID(), device: "Mini", groups: groups, date: Date())
+    #expect(throws: CommitFlowError.self) { try mini.exchange(in: linked) }
+    #expect(!FileManager.default.fileExists(atPath: linked.appendingPathComponent(mini.filename).path))
+    #expect(try mini.exchange(in: folder).isEmpty)
+    let data = try String(contentsOf: folder.appendingPathComponent(mini.filename), encoding: .utf8)
+    for hidden in ["unfinished.txt", "Sensitive subject", fixture.directory.path, "private-checkout", "origin.git"] {
+        #expect(!data.contains(hidden))
+    }
+    let suite = "reports-\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let laptop = RepositoryStore(defaults: defaults)
+    laptop.roots = [fixture.watched]
+    #expect(laptop.macReports.folder == nil)
+    laptop.macReports.configure(folder)
+    laptop.refresh()
+    for _ in 0..<500 where laptop.macReports.lastWritten == nil { try await Task.sleep(for: .milliseconds(10)) }
+    let report = try #require(laptop.macReports.peers.first)
+    #expect(report.device == "Mini" && report.id == mini.id)
+    #expect(report.summary(forProjectNamed: "example")?.contains("feature/weekly") == true)
+    #expect(report.summary(forProjectNamed: "different") == nil)
+    #expect(report.items.map(\.branch) == ["feature/weekly", "feature/weekly"])
+    #expect(report.items.map(\.status) == ["1 changed file", "Local branch"])
+    let restored = MacReports(defaults: defaults)
+    #expect(restored.folder?.path == folder.path)
+    restored.refresh(groups: [])
+    for _ in 0..<500 where restored.lastWritten == nil { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(restored.peers.map(\.id) == [mini.id])
+    #expect(try mini.exchange(in: folder).count == 1)
+    restored.configure(nil)
+    #expect(MacReports(defaults: defaults).folder == nil)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
+}
